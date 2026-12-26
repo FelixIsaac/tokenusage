@@ -1359,7 +1359,7 @@ fn draw_timeline_tab(frame: &mut ratatui::Frame<'_>, area: Rect, state: &Dashboa
         [
             Constraint::Length(12),
             Constraint::Min(20),
-            Constraint::Length(12),
+            Constraint::Length(14),
             Constraint::Length(12),
             Constraint::Length(14),
             Constraint::Length(14),
@@ -1370,7 +1370,7 @@ fn draw_timeline_tab(frame: &mut ratatui::Frame<'_>, area: Rect, state: &Dashboa
         Row::new(vec![
             "Date",
             "Primary Models",
-            "Input",
+            "Uncached Input",
             "Output",
             "Cache Read",
             "Total Tokens",

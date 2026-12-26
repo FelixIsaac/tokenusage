@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **Clearer token columns:** `Input` is now `Uncached Input`, because it only counts prompt tokens that were neither read from nor written to the cache. The medium-width table shows `Prompt` (uncached + cache write + cache read), `Output` and `Cached %`, so `Prompt` + `Output` adds up to `Total Tokens`. JSON field names are unchanged.
+
+### Fixed
+- **Prompts counted twice through a gateway:** Some gateways log one Claude Code request first as all new input and then with its cache split. The parser kept the highest value of each field, so the same prompt was counted as both. It now keeps one snapshot per request. The parse cache rebuilds itself once after upgrading.
+
 ## [1.14.0] - 2026-11-27
 
 ### Added

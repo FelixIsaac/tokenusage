@@ -182,6 +182,19 @@ pub struct TokenCounts {
 }
 
 impl TokenCounts {
+    /// Everything sent to the model: uncached input, cache writes and cache reads.
+    pub fn prompt_tokens(&self) -> u64 {
+        self.input_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
+    }
+
+    /// Share of the prompt served from cache, in percent. `None` when there was no prompt.
+    pub fn cached_pct(&self) -> Option<f64> {
+        match self.prompt_tokens() {
+            0 => None,
+            prompt => Some(self.cache_read_input_tokens as f64 / prompt as f64 * 100.0),
+        }
+    }
+
     /// Accumulate another `TokenCounts` into this one (mutable addition).
     pub fn add_assign(&mut self, other: TokenCounts) {
         self.input_tokens += other.input_tokens;

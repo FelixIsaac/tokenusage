@@ -96,15 +96,16 @@ fn layout_columns(layout: TableLayout, show_activity: bool) -> Vec<&'static str>
             if show_activity {
                 cols.push("Tok/hr");
             } else {
-                cols.push("Input");
+                cols.push("Prompt");
                 cols.push("Output");
+                cols.push("Cached %");
             }
         }
         TableLayout::Full => {
             if show_activity {
                 cols.push("Tok/hr");
             }
-            cols.push("Input");
+            cols.push("Uncached Input");
             cols.push("Output");
             cols.push("Cache Create");
             cols.push("Cache Read");
@@ -152,8 +153,9 @@ fn layout_total_row(
                     t.total_tokens,
                 )));
             } else {
-                cells.push(bold(format_u64(t.input_tokens)));
+                cells.push(bold(format_u64(t.prompt_tokens())));
                 cells.push(bold(format_u64(t.output_tokens)));
+                cells.push(bold(format_cached_pct(t)));
             }
         }
         TableLayout::Full => {
@@ -404,7 +406,7 @@ fn trend_lines(trend: &ReportTrend) -> Vec<String> {
     ];
 
     for (label, old, new) in [
-        ("Fresh Input", before.input_tokens, after.input_tokens),
+        ("Uncached Input", before.input_tokens, after.input_tokens),
         ("Output", before.output_tokens, after.output_tokens),
         (
             "Reasoning",
@@ -835,8 +837,9 @@ fn primary_row(row: &DailyRow, layout: TableLayout, show_activity: bool) -> Row 
                 Row::from(vec![
                     Cell::new(format_date_cell(&row.date)),
                     Cell::new(format_model_multiline(&row.models, layout)),
-                    Cell::new(format_u64(row.totals.input_tokens)),
+                    Cell::new(format_u64(row.totals.prompt_tokens())),
                     Cell::new(format_u64(row.totals.output_tokens)),
+                    Cell::new(format_cached_pct(&row.totals)),
                     Cell::new(format_u64(row.totals.total_tokens)),
                     Cell::new(format_usd(row.totals.cost_usd)).fg(Color::Green),
                 ])
@@ -923,8 +926,9 @@ fn add_breakdown_rows(table: &mut Table, row: &DailyRow, layout: TableLayout, sh
                     table.add_row(Row::from(vec![
                         Cell::new("").fg(Color::DarkGrey),
                         model_cell,
-                        Cell::new(format_u64(counts.input_tokens)).fg(Color::DarkGrey),
+                        Cell::new(format_u64(counts.prompt_tokens())).fg(Color::DarkGrey),
                         Cell::new(format_u64(counts.output_tokens)).fg(Color::DarkGrey),
+                        Cell::new(format_cached_pct(counts)).fg(Color::DarkGrey),
                         Cell::new(format_u64(counts.total_tokens)).fg(Color::DarkGrey),
                         Cell::new(format_usd(counts.cost_usd)).fg(Color::DarkGrey),
                     ]));
@@ -1431,8 +1435,9 @@ fn tui_headers(layout: TableLayout, show_activity: bool) -> Vec<&'static str> {
                 vec![
                     "Date",
                     "Models",
-                    "Input",
+                    "Prompt",
                     "Output",
+                    "Cached %",
                     "Total Tokens",
                     "Cost (USD)",
                 ]
@@ -1445,7 +1450,7 @@ fn tui_headers(layout: TableLayout, show_activity: bool) -> Vec<&'static str> {
                     "Models",
                     "Coding",
                     "Tok/hr",
-                    "Input",
+                    "Uncached Input",
                     "Output",
                     "Cache Create",
                     "Cache Read",
@@ -1456,7 +1461,7 @@ fn tui_headers(layout: TableLayout, show_activity: bool) -> Vec<&'static str> {
                 vec![
                     "Date",
                     "Models",
-                    "Input",
+                    "Uncached Input",
                     "Output",
                     "Cache Create",
                     "Cache Read",
@@ -1502,8 +1507,9 @@ fn tui_constraints(layout: TableLayout, show_activity: bool) -> Vec<Constraint> 
                 vec![
                     Constraint::Length(12),
                     Constraint::Percentage(30),
+                    Constraint::Length(15),
                     Constraint::Length(13),
-                    Constraint::Length(13),
+                    Constraint::Length(9),
                     Constraint::Length(15),
                     Constraint::Length(12),
                 ]
@@ -1516,10 +1522,10 @@ fn tui_constraints(layout: TableLayout, show_activity: bool) -> Vec<Constraint> 
                     Constraint::Percentage(26),
                     Constraint::Length(11),
                     Constraint::Length(14),
+                    Constraint::Length(14),
                     Constraint::Length(13),
                     Constraint::Length(13),
-                    Constraint::Length(13),
-                    Constraint::Length(13),
+                    Constraint::Length(15),
                     Constraint::Length(15),
                     Constraint::Length(12),
                 ]
@@ -1527,16 +1533,23 @@ fn tui_constraints(layout: TableLayout, show_activity: bool) -> Vec<Constraint> 
                 vec![
                     Constraint::Length(12),
                     Constraint::Percentage(30),
+                    Constraint::Length(14),
                     Constraint::Length(13),
                     Constraint::Length(13),
-                    Constraint::Length(13),
-                    Constraint::Length(13),
+                    Constraint::Length(15),
                     Constraint::Length(15),
                     Constraint::Length(12),
                 ]
             }
         }
     }
+}
+
+/// Share of the prompt that was served from cache, matching the cache hit rate in Insights.
+pub(crate) fn format_cached_pct(counts: &TokenCounts) -> String {
+    counts
+        .cached_pct()
+        .map_or_else(|| "-".to_string(), |pct| format!("{pct:.1}%"))
 }
 
 fn tui_rows(report: &DailyReport, layout: TableLayout, show_activity: bool) -> Vec<Vec<String>> {
@@ -1587,8 +1600,9 @@ fn tui_day_row(row: &DailyRow, layout: TableLayout, show_activity: bool) -> Vec<
                 vec![
                     date,
                     models,
-                    format_u64(row.totals.input_tokens),
+                    format_u64(row.totals.prompt_tokens()),
                     format_u64(row.totals.output_tokens),
+                    format_cached_pct(&row.totals),
                     format_u64(row.totals.total_tokens),
                     format_usd(row.totals.cost_usd),
                 ]
@@ -1662,8 +1676,9 @@ fn tui_total_row(report: &DailyReport, layout: TableLayout, show_activity: bool)
                 vec![
                     "TOTAL".to_string(),
                     models_cell,
-                    format_u64(report.totals.input_tokens),
+                    format_u64(report.totals.prompt_tokens()),
                     format_u64(report.totals.output_tokens),
+                    format_cached_pct(&report.totals),
                     format_u64(report.totals.total_tokens),
                     format_usd(report.totals.cost_usd),
                 ]

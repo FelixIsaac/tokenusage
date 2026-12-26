@@ -10,6 +10,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::ReportInsights;
 use crate::cli::{CommonArgs, GuiArgs, SortOrder};
+use crate::output::format_cached_pct;
 use crate::pipeline::{ReportPeriod, collect_report};
 use crate::types::{DailyReport, DailyRow, SourceKind, TableLayout, TokenCounts};
 
@@ -1058,9 +1059,11 @@ fn build_table_header(layout: TableLayout) -> Element<'static, Message> {
             column_separator(true),
             table_cell("Models", 4, Horizontal::Left, false, true),
             column_separator(true),
-            table_cell("Input", 2, Horizontal::Right, true, true),
+            table_cell("Prompt", 2, Horizontal::Right, true, true),
             column_separator(true),
             table_cell("Output", 2, Horizontal::Right, true, true),
+            column_separator(true),
+            table_cell("Cached %", 1, Horizontal::Right, true, true),
             column_separator(true),
             table_cell("Total Tokens", 2, Horizontal::Right, true, true),
             column_separator(true),
@@ -1071,7 +1074,7 @@ fn build_table_header(layout: TableLayout) -> Element<'static, Message> {
             column_separator(true),
             table_cell("Models", 4, Horizontal::Left, false, true),
             column_separator(true),
-            table_cell("Input", 2, Horizontal::Right, true, true),
+            table_cell("Uncached Input", 2, Horizontal::Right, true, true),
             column_separator(true),
             table_cell("Output", 2, Horizontal::Right, true, true),
             column_separator(true),
@@ -1133,7 +1136,7 @@ fn report_row(row: &DailyRow, layout: TableLayout) -> Element<'static, Message> 
             ),
             column_separator(false),
             table_cell_owned(
-                format_u64(row.totals.input_tokens),
+                format_u64(row.totals.prompt_tokens()),
                 2,
                 Horizontal::Right,
                 true,
@@ -1143,6 +1146,14 @@ fn report_row(row: &DailyRow, layout: TableLayout) -> Element<'static, Message> 
             table_cell_owned(
                 format_u64(row.totals.output_tokens),
                 2,
+                Horizontal::Right,
+                true,
+                false,
+            ),
+            column_separator(false),
+            table_cell_owned(
+                format_cached_pct(&row.totals),
+                1,
                 Horizontal::Right,
                 true,
                 false,
@@ -1260,7 +1271,7 @@ fn report_totals_row(totals: &TokenCounts, layout: TableLayout) -> Element<'stat
             table_cell_owned("-".to_string(), 4, Horizontal::Left, false, true),
             column_separator(true),
             table_cell_owned(
-                format_u64(totals.input_tokens),
+                format_u64(totals.prompt_tokens()),
                 2,
                 Horizontal::Right,
                 true,
@@ -1274,6 +1285,8 @@ fn report_totals_row(totals: &TokenCounts, layout: TableLayout) -> Element<'stat
                 true,
                 true,
             ),
+            column_separator(true),
+            table_cell_owned(format_cached_pct(totals), 1, Horizontal::Right, true, true,),
             column_separator(true),
             table_cell_owned(
                 format_u64(totals.total_tokens),
@@ -1511,7 +1524,7 @@ fn min_table_width(layout: TableLayout) -> f32 {
     // total = portion_count * min_unit_width + separator_count * separator_width + safety_margin
     let (portion_count, separator_count, min_unit_width) = match layout {
         TableLayout::Compact => (12.0, 3.0, 76.0),
-        TableLayout::Standard => (14.0, 5.0, 74.0),
+        TableLayout::Standard => (15.0, 6.0, 74.0),
         TableLayout::Full => (18.0, 7.0, 72.0),
     };
 

@@ -439,9 +439,9 @@ pub(super) fn parse_files_with_cache(
     }
 
     // Cross-file deduplication for Claude (handles resumed/forked transcripts deterministically
-    // using max() per token channel) and Grok (if prompt copies exist across files).
+    // keeping each request's final snapshot) and Grok (if prompt copies exist across files).
     if files.iter().any(|file| file.source == SourceKind::Claude) {
-        dedupe_claude_events_max_merge(&mut internal_events, &pricing);
+        dedupe_claude_events(&mut internal_events, &pricing);
     }
     if files.iter().any(|file| {
         matches!(
@@ -1406,52 +1406,55 @@ pub(super) enum MultiLineResult {
     MissingUsage,
 }
 
-fn merge_usage_max(dst: &mut UsageAccumulator, src: UsageAccumulator) -> bool {
-    let mut changed = false;
-    if src.input_tokens > dst.input_tokens {
-        dst.input_tokens = src.input_tokens;
-        changed = true;
+/// Merge a repeated Claude record (same message and request) into the one already held.
+///
+/// Repeats are snapshots of one request, so exactly one snapshot's token split is kept.
+/// Taking the highest value of each field instead would count the same prompt twice when
+/// a gateway first logs it as all new input and then as mostly cache reads.
+///
+/// The final snapshot has the most output. Ties prefer the one that knows about caching.
+/// The choice does not depend on the order in which files are read.
+fn merge_claude_snapshot(
+    dst: &mut UsageAccumulator,
+    dst_cache_1h: &mut u64,
+    src: UsageAccumulator,
+    src_cache_1h: u64,
+) -> bool {
+    let rank = |u: &UsageAccumulator| {
+        (
+            u.output_tokens,
+            u.cache_read_input_tokens + u.cache_creation_input_tokens,
+            u.cache_read_input_tokens,
+            u.input_tokens,
+            u.reasoning_output_tokens,
+        )
+    };
+    let src_wins = rank(&src) > rank(dst);
+    let cache_1h = if src.cache_creation_input_tokens == dst.cache_creation_input_tokens {
+        src_cache_1h.max(*dst_cache_1h)
+    } else if src_wins {
+        src_cache_1h
+    } else {
+        *dst_cache_1h
+    };
+    let changed = src_wins || cache_1h != *dst_cache_1h;
+    if src_wins {
+        *dst = src;
     }
-    if src.cache_creation_input_tokens > dst.cache_creation_input_tokens {
-        dst.cache_creation_input_tokens = src.cache_creation_input_tokens;
-        changed = true;
-    }
-    if src.cache_read_input_tokens > dst.cache_read_input_tokens {
-        dst.cache_read_input_tokens = src.cache_read_input_tokens;
-        changed = true;
-    }
-    if src.output_tokens > dst.output_tokens {
-        dst.output_tokens = src.output_tokens;
-        changed = true;
-    }
-    if src.reasoning_output_tokens > dst.reasoning_output_tokens {
-        dst.reasoning_output_tokens = src.reasoning_output_tokens;
-        changed = true;
-    }
+    *dst_cache_1h = cache_1h;
     changed
 }
 
-fn merge_ctx_max(dst: &mut PricingContext, src: PricingContext) -> bool {
-    let mut changed = false;
-    if src.cache_creation_1h_tokens > dst.cache_creation_1h_tokens {
-        dst.cache_creation_1h_tokens = src.cache_creation_1h_tokens;
-        changed = true;
+fn merge_reported_cost_max(dst: &mut Option<f64>, src: Option<f64>) -> bool {
+    match (*dst, src) {
+        (None, Some(_)) => *dst = src,
+        (Some(d), Some(s)) if s > d => *dst = src,
+        _ => return false,
     }
-    match (dst.reported_cost_usd, src.reported_cost_usd) {
-        (None, Some(s)) => {
-            dst.reported_cost_usd = Some(s);
-            changed = true;
-        }
-        (Some(d), Some(s)) if s > d => {
-            dst.reported_cost_usd = Some(s);
-            changed = true;
-        }
-        _ => {}
-    }
-    changed
+    true
 }
 
-fn dedupe_claude_events_max_merge(events: &mut Vec<InternalEvent>, pricing: &PricingTable) {
+fn dedupe_claude_events(events: &mut Vec<InternalEvent>, pricing: &PricingTable) {
     let mut seen = HashMap::<u64, usize>::new();
     let mut out = Vec::<InternalEvent>::with_capacity(events.len());
     for item in events.drain(..) {
@@ -1465,8 +1468,16 @@ fn dedupe_claude_events_max_merge(events: &mut Vec<InternalEvent>, pricing: &Pri
         };
         if let Some(&idx) = seen.get(&hash) {
             let held = &mut out[idx];
-            let mut changed = merge_usage_max(&mut held.event.usage, item.event.usage);
-            changed |= merge_ctx_max(&mut held.pricing_ctx, item.pricing_ctx);
+            let mut changed = merge_claude_snapshot(
+                &mut held.event.usage,
+                &mut held.pricing_ctx.cache_creation_1h_tokens,
+                item.event.usage,
+                item.pricing_ctx.cache_creation_1h_tokens,
+            );
+            changed |= merge_reported_cost_max(
+                &mut held.pricing_ctx.reported_cost_usd,
+                item.pricing_ctx.reported_cost_usd,
+            );
             if changed {
                 held.event.usage.cost_usd = pricing
                     .estimate_cost_with_context(
@@ -1751,20 +1762,30 @@ pub(super) fn parse_single_file(
                 if let Some(&c_idx) = claude_cached_idx.get(&hash) {
                     is_dup = true;
                     let c_ev = &mut cached_events[c_idx];
-                    merge_usage_max(&mut c_ev.usage, parsed.event.usage);
-                    if parsed.pricing_ctx.cache_creation_1h_tokens > c_ev.cache_creation_1h_tokens {
-                        c_ev.cache_creation_1h_tokens = parsed.pricing_ctx.cache_creation_1h_tokens;
-                    }
-                    if let Some(rc) = parsed.pricing_ctx.reported_cost_usd {
-                        c_ev.reported_cost_usd =
-                            Some(c_ev.reported_cost_usd.map_or(rc, |prev| prev.max(rc)));
-                    }
+                    merge_claude_snapshot(
+                        &mut c_ev.usage,
+                        &mut c_ev.cache_creation_1h_tokens,
+                        parsed.event.usage,
+                        parsed.pricing_ctx.cache_creation_1h_tokens,
+                    );
+                    merge_reported_cost_max(
+                        &mut c_ev.reported_cost_usd,
+                        parsed.pricing_ctx.reported_cost_usd,
+                    );
                 }
                 if let Some(&l_idx) = claude_local_idx.get(&hash) {
                     is_dup = true;
                     let l_ev = &mut local_events[l_idx];
-                    merge_usage_max(&mut l_ev.event.usage, parsed.event.usage);
-                    merge_ctx_max(&mut l_ev.pricing_ctx, parsed.pricing_ctx);
+                    merge_claude_snapshot(
+                        &mut l_ev.event.usage,
+                        &mut l_ev.pricing_ctx.cache_creation_1h_tokens,
+                        parsed.event.usage,
+                        parsed.pricing_ctx.cache_creation_1h_tokens,
+                    );
+                    merge_reported_cost_max(
+                        &mut l_ev.pricing_ctx.reported_cost_usd,
+                        parsed.pricing_ctx.reported_cost_usd,
+                    );
                 }
                 if is_dup {
                     continue;
@@ -5870,7 +5891,7 @@ mod cache_tests {
     }
 
     #[test]
-    fn claude_max_merge_dedupe_1h_fast_advisor_and_synthetic() {
+    fn claude_dedupe_1h_fast_advisor_and_synthetic() {
         let synth = r#"{"type":"assistant","timestamp":"2026-10-01T10:00:00Z","message":{"id":"m0","model":"<synthetic>","usage":{"input_tokens":50,"output_tokens":5}}}"#;
         assert!(matches!(
             parse_claude_usage_line_records(synth),
@@ -5943,6 +5964,37 @@ mod cache_tests {
         assert_eq!(adv_ev.usage.input_tokens, 50);
         assert_eq!(adv_ev.usage.output_tokens, 20);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_duplicate_snapshots_do_not_count_the_prompt_twice() {
+        // A gateway logs the prompt as all new input first, then with its cache split.
+        let first = UsageAccumulator {
+            input_tokens: 390_155,
+            ..UsageAccumulator::default()
+        };
+        let last = UsageAccumulator {
+            input_tokens: 435,
+            cache_read_input_tokens: 387_456,
+            output_tokens: 790,
+            ..UsageAccumulator::default()
+        };
+        for order in [[first, last, first], [last, first, last]] {
+            let (mut held, mut cache_1h) = (order[0], 0);
+            for next in &order[1..] {
+                merge_claude_snapshot(&mut held, &mut cache_1h, *next, 0);
+            }
+            assert_eq!(held, last);
+        }
+
+        // Before any output arrives, the snapshot that knows about caching wins.
+        let cached = UsageAccumulator {
+            output_tokens: 0,
+            ..last
+        };
+        let (mut held, mut cache_1h) = (first, 0);
+        assert!(merge_claude_snapshot(&mut held, &mut cache_1h, cached, 0));
+        assert_eq!(held, cached);
     }
 
     #[test]

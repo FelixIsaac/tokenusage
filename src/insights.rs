@@ -427,9 +427,7 @@ fn cache_savings<'a>(
 }
 
 fn cache_hit_pct(totals: &TokenCounts) -> Option<f64> {
-    let prompt_tokens =
-        totals.input_tokens + totals.cache_creation_input_tokens + totals.cache_read_input_tokens;
-    percent(totals.cache_read_input_tokens, prompt_tokens)
+    totals.cached_pct()
 }
 
 fn cache_reuse_ratio(totals: &TokenCounts) -> Option<f64> {
