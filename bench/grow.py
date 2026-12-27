@@ -1,6 +1,6 @@
 # Cut every log at a random byte, run (fills the cache), restore the full log, run again, compare with a fresh run.
 import os,random,subprocess,sys,json
-B=os.path.dirname(os.path.abspath(__file__)); H=B+'/grow'; random.seed(7)
+B=os.environ['TU_BENCH']; H=B+'/grow'; random.seed(7)
 env=dict(os.environ,HOME=H)
 def run(*a): return subprocess.run([B+'/tu-blood','daily','--json',*a],env=env,capture_output=True,check=True).stdout
 logs=[os.path.join(r,f) for r,_,fs in os.walk(H+'/.claude/projects') for f in fs if f.endswith('.jsonl')]

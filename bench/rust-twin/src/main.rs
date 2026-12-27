@@ -77,10 +77,16 @@ fn main() {
     let caches = format!("{home}/Library/Caches/tokenusage");
     let path = if cached { format!("{caches}/parse-cache-twin-v1.bin") } else { String::new() };
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let timing = std::env::args().any(|a| a == "--timing");
+    let mut t = std::time::Instant::now();
+    let mut mark = |what: &str| { if timing { eprintln!("{} us  {what}", t.elapsed().as_micros()) } t = std::time::Instant::now() };
     let mut prices = prices::Prices::new();
     for n in ["openrouter-pricing-v1.json", "litellm-pricing-v1.json"] { prices.add_list(&std::fs::read(format!("{caches}/{n}")).unwrap_or_default()) }
+    mark("prices");
     let cache = Cache::open(&path);
+    mark("open cache");
     let found = find_logs(&format!("{home}/.claude/projects"), &cache, workers);
+    mark("find and read");
 
     let d = cache.map.bytes();
     let (nh, all) = (found.hits.len(), found.hits.len() + found.fresh.len());
@@ -154,6 +160,8 @@ fn main() {
     w.push_str("],\"totals\":");
     total.put(&mut w);
     w.push('}');
+    mark("add up");
     if cached { cache.save(&path, &found) }
     println!("{w}");
+    mark("save cache, print");
 }

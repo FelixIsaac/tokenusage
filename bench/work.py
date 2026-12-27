@@ -1,6 +1,6 @@
 # Instructions, cycles and peak memory per run, from /usr/bin/time -l. Median of n runs, taking turns.
 import os,re,statistics as st,subprocess,sys
-B=os.path.dirname(os.path.abspath(__file__)); env=dict(os.environ,HOME=B+'/home')
+B=os.environ['TU_BENCH']; env=dict(os.environ,HOME=B+'/home')
 RF=['--only','claude','--json','--no-history-db','--no-history-overrides','--no-antigravity']
 BREW='/opt/homebrew/bin/tu'
 V={'cached  rust tu 1.14.0':[BREW,'daily',*RF],'cached  rust twin':[B+'/tu-twin'],'cached  blood per file':[B+'/tu-blood','--json','--stat-each'],'cached  blood':[B+'/tu-blood','--json'],

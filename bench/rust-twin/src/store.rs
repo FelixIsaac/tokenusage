@@ -32,8 +32,13 @@ impl Hasher for Mix {
 pub type U64Map<V> = HashMap<u64, V, BuildHasherDefault<Mix>>;
 
 pub fn run_workers<T: Send>(n: usize, f: impl Fn() -> T + Sync) -> Vec<T> {
+    // Blood's runtime asks macOS for this priority on every worker thread; Rust's doesn't.
+    let ask = std::env::var_os("TWIN_PLAIN_THREADS").is_none();
     std::thread::scope(|s| {
-        let all: Vec<_> = (0..n).map(|_| s.spawn(&f)).collect();
+        let all: Vec<_> = (0..n).map(|_| s.spawn(|| {
+            if ask { unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) }; }
+            f()
+        })).collect();
         all.into_iter().map(|h| h.join().unwrap()).collect()
     })
 }

@@ -1,8 +1,8 @@
 # Runs every variant in turn, in a new random order each round, and reports wall time and processor time.
 import os,random,resource,statistics as st,subprocess,sys,time,json
-B=os.path.dirname(os.path.abspath(__file__)); env=dict(os.environ,HOME=B+'/home')
+B=os.environ['TU_BENCH']; env=dict(os.environ,HOME=B+'/home')
 RF=['--only','claude','--json','--no-history-db','--no-history-overrides','--no-antigravity']
-BREW,CARGO='/opt/homebrew/bin/tu','/Users/felix/.cargo/bin/tu'
+BREW='/opt/homebrew/bin/tu'
 V={
  'cached  rust (brew release)':[BREW,'daily',*RF],
  'cached  rust twin':[B+'/tu-twin'],
