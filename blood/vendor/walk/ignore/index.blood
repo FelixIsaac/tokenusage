@@ -1,0 +1,263 @@
+/// Fast-path pattern classification and bucket-map helpers for `ignore.blood`.
+namespace walk
+
+@overflow(wrap)
+priv fn is_path_lit_range(pat: [u8], lo: u64, hi: u64) -> bool {
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = pat[i]
+        if b == 42u8 || b == 63u8 || b == 91u8 || b == 92u8 || b == 123u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn lit_mask32(pat: [u8], lo: u64, hi: u64) -> u32 {
+    let m: u32 = 0u32
+    for i in lo..hi { let b: u8 = pat[i]; if b != 47u8 && b != 92u8 { m = m | (1u32 << (b & 31u8).to_u32()) } }
+    m
+}
+
+@overflow(wrap)
+priv fn classify_single_seg(pat: str, gs: u64, bucket: Bucket, klo: u16, klen: u16, eff_anchored: bool) -> RulePlan {
+    let n: u64 = pat.len
+    let runs: u64 = 0u64
+    let r1_lo: u64 = 0u64
+    let r1_hi: u64 = 0u64
+    let r2_lo: u64 = 0u64
+    let r2_hi: u64 = 0u64
+    let i: u64 = gs
+    while i < n {
+        let b: u8 = pat.byte(i)
+        if b == 63u8 || b == '[' || b == '\\' || b == '{' {
+            return RulePlan {
+                bucket, match_kind: MK_LEAF_GLOB, eff_anchored, has_first_hint: false, hint: 0u8,
+                key_off: klo, key_len: klen, p_off: gs.to_u16(), p_len: (n - gs).to_u16(), s_off: 0u16, s_len: 0u16,
+            }
+        }
+        if b == 42u8 {
+            let lo: u64 = i
+            while i < n && pat.byte(i) == 42u8 { i = i + 1u64 }
+            runs = runs + 1u64
+            if runs == 1u64 { r1_lo = lo; r1_hi = i }
+            else if runs == 2u64 { r2_lo = lo; r2_hi = i }
+            else {
+                return RulePlan {
+                    bucket, match_kind: MK_LEAF_GLOB, eff_anchored, has_first_hint: false, hint: 0u8,
+                    key_off: klo, key_len: klen, p_off: gs.to_u16(), p_len: (n - gs).to_u16(), s_off: 0u16, s_len: 0u16,
+                }
+            }
+        } else {
+            i = i + 1u64
+        }
+    }
+    if runs == 1u64 {
+        let plen: u64 = r1_lo - gs
+        let slen: u64 = n - r1_hi
+        if plen == 0u64 && slen == 0u64 {
+            return RulePlan {
+                bucket, match_kind: MK_ALWAYS, eff_anchored, has_first_hint: false, hint: 0u8,
+                key_off: klo, key_len: klen, p_off: 0u16, p_len: 0u16, s_off: 0u16, s_len: 0u16,
+            }
+        }
+        if plen == 0u64 {
+            if bucket is Bucket.Ext && r1_hi + 1u64 == klo.to_u64() && pat.byte(r1_hi) == '.' {
+                return RulePlan {
+                    bucket, match_kind: MK_ALWAYS, eff_anchored, has_first_hint: false, hint: 0u8,
+                    key_off: klo, key_len: klen, p_off: 0u16, p_len: 0u16, s_off: 0u16, s_len: 0u16,
+                }
+            }
+            return RulePlan {
+                bucket, match_kind: MK_LEAF_SUFFIX, eff_anchored, has_first_hint: false, hint: pat.byte(n - 1u64),
+                key_off: klo, key_len: klen, p_off: 0u16, p_len: 0u16, s_off: r1_hi.to_u16(), s_len: slen.to_u16(),
+            }
+        }
+        if slen == 0u64 {
+            return RulePlan {
+                bucket, match_kind: MK_LEAF_PREFIX, eff_anchored, has_first_hint: true, hint: pat.byte(gs),
+                key_off: klo, key_len: klen, p_off: gs.to_u16(), p_len: plen.to_u16(), s_off: 0u16, s_len: 0u16,
+            }
+        }
+        let aklo: u16 = if bucket is Bucket.General { pat.byte(n - 1u64).to_u16() } else { klo }
+        return RulePlan {
+            bucket, match_kind: MK_LEAF_AFFIX, eff_anchored, has_first_hint: true, hint: pat.byte(gs),
+            key_off: aklo, key_len: klen, p_off: gs.to_u16(), p_len: plen.to_u16(), s_off: r1_hi.to_u16(), s_len: slen.to_u16(),
+        }
+    }
+    if runs == 2u64 && r1_lo == gs && r2_hi == n && r2_lo > r1_hi {
+        let mk32: u32 = if bucket is Bucket.General { lit_mask32(pat, r1_hi, r2_lo) } else { 0u32 }
+        return RulePlan {
+            bucket, match_kind: MK_LEAF_CONTAINS, eff_anchored, has_first_hint: false, hint: pat.byte(r2_lo - 1u64),
+            key_off: if bucket is Bucket.General { (mk32 & 0xffffu32).to_u16() } else { klo },
+            key_len: if bucket is Bucket.General { (mk32 >> 16u32).to_u16() } else { klen },
+            p_off: r1_hi.to_u16(), p_len: (r2_lo - r1_hi).to_u16(), s_off: 0u16, s_len: 0u16,
+        }
+    }
+    RulePlan {
+        bucket, match_kind: MK_LEAF_GLOB, eff_anchored, has_first_hint: false, hint: 0u8,
+        key_off: klo, key_len: klen, p_off: gs.to_u16(), p_len: (n - gs).to_u16(), s_off: 0u16, s_len: 0u16,
+    }
+}
+
+@overflow(wrap)
+priv fn classify_rule(pat: str, anchored: bool) -> RulePlan {
+    let n: u64 = pat.len
+    if n == 0u64 || n > MAX_FAST_PAT {
+        return RulePlan {
+            bucket: Bucket.General, match_kind: MK_GLOB, eff_anchored: anchored, has_first_hint: false, hint: 0u8,
+            key_off: 0u16, key_len: 0u16, p_off: 0u16, p_len: 0u16, s_off: 0u16, s_len: 0u16,
+        }
+    }
+    if pat.byte(0u64) == 42u8 && n >= 3u64 && pat.byte(1u64) == '.' {
+        let ok_ext: bool = true
+        let j: u64 = 2u64
+        while j < n {
+            let b: u8 = pat.byte(j)
+            if b == 42u8 || b == '.' || b == '/' || b == 63u8 || b == '[' || b == '\\' || b == '{' {
+                ok_ext = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok_ext {
+            return RulePlan {
+                bucket: Bucket.Ext, match_kind: MK_ALWAYS, eff_anchored: anchored, has_first_hint: false, hint: 0u8,
+                key_off: 2u16, key_len: (n - 2u64).to_u16(), p_off: 0u16, p_len: 0u16, s_off: 0u16, s_len: 0u16,
+            }
+        }
+    }
+    let gs: u64 = if anchored { strip_globstar_prefix(pat) } else { 0u64 }
+    let seg_lo: u64 = if anchored { pat_leaf_start(pat, 0u64) } else { 0u64 }
+    let single_seg: bool = seg_lo == gs
+    let is_bare_gs: bool = n - gs == 2u64 && pat.byte(gs) == 42u8 && pat.byte(gs + 1u64) == 42u8
+    let eff_anchored: bool = if single_seg && (gs > 0u64 || is_bare_gs) { false } else { anchored }
+
+    let bucket: Bucket = Bucket.General
+    let klo: u16 = 0u16
+    let klen: u16 = 0u16
+    let all_lit: bool = seg_lo < n
+    if seg_lo < n {
+        let tail_lo: u64 = seg_lo
+        let i: u64 = seg_lo
+        while i < n {
+            let b: u8 = pat.byte(i)
+            if b == '\\' {
+                all_lit = false
+                i = if i + 1u64 < n { i + 2u64 } else { n }
+                tail_lo = i
+            } else if b == '[' {
+                all_lit = false
+                i = skip_class(pat, i, n)
+                tail_lo = i
+            } else if b == 42u8 || b == 63u8 || b == '{' {
+                all_lit = false
+                i = i + 1u64
+                tail_lo = i
+            } else {
+                i = i + 1u64
+            }
+        }
+        if all_lit {
+            bucket = Bucket.Exact
+            klo = seg_lo.to_u16()
+            klen = (n - seg_lo).to_u16()
+        } else {
+            let dot: u64 = n
+            while dot > tail_lo {
+                dot = dot - 1u64
+                if pat.byte(dot) == '.' {
+                    if dot + 1u64 < n {
+                        bucket = Bucket.Ext
+                        klo = (dot + 1u64).to_u16()
+                        klen = (n - dot - 1u64).to_u16()
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    if single_seg {
+        if all_lit {
+            return RulePlan {
+                bucket, match_kind: MK_ALWAYS, eff_anchored, has_first_hint: false, hint: 0u8,
+                key_off: klo, key_len: klen, p_off: 0u16, p_len: 0u16, s_off: 0u16, s_len: 0u16,
+            }
+        }
+        return classify_single_seg(pat, gs, bucket, klo, klen, eff_anchored)
+    }
+
+    if is_path_lit_range(pat, 0u64, n) {
+        return RulePlan {
+            bucket, match_kind: MK_PATH_LIT, eff_anchored, has_first_hint: true, hint: pat.byte(0u64),
+            key_off: klo, key_len: klen, p_off: 0u16, p_len: n.to_u16(), s_off: 0u16, s_len: 0u16,
+        }
+    }
+    if n >= 4u64 && pat.byte(n - 3u64) == '/' && pat.byte(n - 2u64) == 42u8 && pat.byte(n - 1u64) == 42u8 {
+        if is_path_lit_range(pat, 0u64, n - 3u64) {
+            return RulePlan {
+                bucket, match_kind: MK_PATH_PREFIX, eff_anchored, has_first_hint: true, hint: pat.byte(0u64),
+                key_off: klo, key_len: klen, p_off: 0u16, p_len: (n - 3u64).to_u16(), s_off: 0u16, s_len: 0u16,
+            }
+        }
+        if gs > 0u64 && n >= gs + 4u64 && pat.byte(gs) != '/' && pat.byte(n - 4u64) != '/'
+            && is_path_lit_range(pat, gs, n - 3u64) {
+            let mk32: u32 = lit_mask32(pat, gs, n - 3u64)
+            return RulePlan {
+                bucket: Bucket.General, match_kind: MK_PATH_CONTAINS, eff_anchored, has_first_hint: false,
+                hint: pat.byte(n - 4u64),
+                key_off: (mk32 & 0xffffu32).to_u16(), key_len: (mk32 >> 16u32).to_u16(),
+                p_off: gs.to_u16(), p_len: (n - 3u64 - gs).to_u16(), s_off: 0u16, s_len: 0u16,
+            }
+        }
+    }
+    let fb: u8 = pat.byte(0u64)
+    let has_fb: bool = gs == 0u64 && fb != 42u8 && fb != 63u8 && fb != 91u8 && fb != 92u8 && fb != 123u8
+    RulePlan {
+        bucket, match_kind: MK_GLOB, eff_anchored, has_first_hint: has_fb, hint: if has_fb { fb } else { 0u8 },
+        key_off: klo, key_len: klen, p_off: 0u16, p_len: 0u16, s_off: 0u16, s_len: 0u16,
+    }
+}
+
+/// Pushes `pattern[klo..khi]` as a bucket key, folded when the stack is case-insensitive: the
+/// rule keeps its exact pattern bytes, only the lookup key is normalized.
+priv fn bucket_push_fold(mut m: std.Map<str, u64>, pattern: str, klo: u64, khi: u64, case_mode: CaseMode, head: u64) -> u64 {
+    if !(case_mode is CaseMode.Insensitive) {
+        if klo == 0u64 && khi == pattern.len { return bucket_push(mut m, pattern, head) }
+        return bucket_push(mut m, pattern[klo..khi], head)
+    }
+    if klo == 0u64 && khi == pattern.len { return bucket_push(mut m, lower_ascii_str(pattern), head) }
+    let sub: str = pattern[klo..khi].clone()
+    bucket_push(mut m, lower_ascii_str(sub), head)
+}
+
+/// Removes the folded bucket key for `pattern[klo..khi]` (the inverse of `bucket_push_fold`).
+priv fn bucket_pop_fold(mut m: std.Map<str, u64>, pattern: str, klo: u64, khi: u64, case_mode: CaseMode, prev: u64) {
+    if !(case_mode is CaseMode.Insensitive) {
+        if klo == 0u64 && khi == pattern.len { bucket_pop(mut m, pattern, prev) } else { bucket_pop(mut m, pattern[klo..khi], prev) }
+        return
+    }
+    if klo == 0u64 && khi == pattern.len {
+        bucket_pop(mut m, lower_ascii_str(pattern), prev)
+    } else {
+        let sub: str = pattern[klo..khi].clone()
+        bucket_pop(mut m, lower_ascii_str(sub), prev)
+    }
+}
+
+priv fn bucket_push(mut m: std.Map<str, u64>, key: view str, head: u64) -> u64 {
+    let slot: u64 = m.ensure_str(key, 0u64)
+    let prev: u64 = m.values_view()[slot]
+    m.with_value_mut(slot, |mut v: u64| { v = head })
+    prev
+}
+
+priv fn bucket_pop(mut m: std.Map<str, u64>, key: str, prev: u64) {
+    if prev == 0u64 {
+        let _ = m.remove(key)
+    } else if m.index_of_str_opt(key) is .Some(slot) {
+        m.with_value_mut(slot, |mut v: u64| { v = prev })
+    }
+}

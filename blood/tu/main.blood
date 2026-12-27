@@ -1,0 +1,84 @@
+/// `tu` in Blood. So far: Claude Code logs, daily, weekly and monthly, as JSON.
+namespace tu
+
+priv struct Options {
+    period: Period = Period.Daily, json: bool = false, cache: bool = true, timing: bool = false,
+    range: Range = Range { from: -1_000_000i64, to: 1_000_000i64 }, workers: u64 = 0u64,
+}
+
+struct Usage_error { message: str }
+
+priv fn day_of(text: str) -> i64 fails { Usage_error } {
+    try { std.time.days_from_civil(std.time.parse_date(text)?) } catch {
+        std.Malformed { .. } => fail Usage_error { message: "not a date: $text (use YYYY-MM-DD)" },
+    }
+}
+
+priv fn read_options(args: Vec<str>) -> Options fails { Usage_error } {
+    let o: Options = Options {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        let value: str = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
+        if a == "claude" { }
+        else if a == "daily" { o.period = .Daily }
+        else if a == "weekly" { o.period = .Weekly }
+        else if a == "monthly" { o.period = .Monthly }
+        else if a == "--json" || a == "-j" { o.json = true }
+        else if a == "--no-cache" { o.cache = false }
+        else if a == "--timing" { o.timing = true }
+        else if a == "--since" || a == "-s" { o.range.from = day_of(value)?; i = i + 1u64 }
+        else if a == "--until" || a == "-u" { o.range.to = day_of(value)?; i = i + 1u64 }
+        else if a == "--workers" {
+            o.workers = std.num.parse_u64(value) ?? 0u64
+            i = i + 1u64
+        }
+        else { fail Usage_error { message: "unknown option: $a" } }
+        i = i + 1u64
+    }
+    o
+}
+
+priv fn mark(on: bool, what: str, mut since: u64) needs { std.sys.Stdio } {
+    if !on { return }
+    let now: u64 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("${(now - since) / 1000u64} us  $what")
+    since = std.perf.now_ns()
+}
+
+priv fn run(o: Options) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let t: u64 = std.perf.now_ns()
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let caches: str = "$home/Library/Caches/tokenusage"
+    let cache_path: str = "$caches/parse-cache-blood-v1.bin"
+    let workers: u64 = if o.workers > 0u64 { o.workers } else { std.tasks.Tasks.width() }
+
+    let prices: Prices = Prices.new()
+    for name: str in ["openrouter-pricing-v1.json", "litellm-pricing-v1.json"] {
+        let list: Vec<u8> = try { std.sys.Fs.read("$caches/$name")? } catch { std.sys.IoError { .. } => [] }
+        prices.add_list(list.view_of())
+    }
+    mark(o.timing, "prices", mut t)
+    let cache: Cache = Cache.open(if o.cache { cache_path.clone() } else { "" })
+    mark(o.timing, "open cache", mut t)
+    let found: Found = find_logs("$home/.claude/projects", cache, workers)
+    mark(o.timing, "find and read ${found.files} logs, ${found.fresh.len()} new", mut t)
+    let rows: Vec<Row> = add_up(cache, found, prices, o.period, o.range, 0i64, workers)
+    mark(o.timing, "add up", mut t)
+    if o.cache { cache.save(cache_path, found) }
+    Cache.close(move cache)
+    mark(o.timing, "save cache", mut t)
+    std.sys.Stdio.println(to_json(rows, o.period))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live, std.os.Libc, std.tasks.PoolTasks, walk.DarwinBulkSys } {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            run(read_options(std.os.args())?)
+            0u8
+        } catch {
+            Usage_error { message } => { std.sys.Stdio.eprintln(message); 2u8 },
+        }
+    }
+}

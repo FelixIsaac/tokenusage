@@ -1,0 +1,93 @@
+/// Bounded, traversal-checked filesystem loader for compiled TZif zoneinfo files.
+namespace time
+
+/// Default system zoneinfo directory on POSIX hosts.
+pub const DEFAULT_ZONEINFO_DIR: str = "/usr/share/zoneinfo"
+
+/// Maximum accepted length of a relative IANA zone name (bytes).
+priv const MAX_ZONE_NAME_LEN: u64 = 255
+
+priv const ZONE_BAD_BYTES: std.bytes.ByteSet = std.bytes.ByteSet.ascii_ctrl_or(b"\\:").union(std.bytes.ByteSet.range(127u8, 255u8))
+
+@cold
+priv fn invalid_zone_name_long(name: str) -> Option<u64> {
+    let nb: [u8] = name
+    let n: u64 = nb.len
+    let bad: u64 = match ZONE_BAD_BYTES.find_first(nb, 0u64) { .Some(p) => p, .None => n }
+    let seg_start: u64 = 0u64
+    loop {
+        let slash: u64 = std.bytes.find_byte(nb, seg_start, bad, 47u8)
+        let stop: u64 = if slash < bad { slash } else if bad < n { return .Some(bad) } else { n }
+        let seg_len: u64 = stop - seg_start
+        if seg_len == 0u64 { return .Some(seg_start) }
+        if seg_len == 1u64 && nb[seg_start] == '.' { return .Some(seg_start) }
+        if seg_len == 2u64 && nb[seg_start] == '.' && nb[seg_start + 1u64] == '.' { return .Some(seg_start) }
+        if stop == n { return .None }
+        seg_start = stop + 1u64
+    }
+}
+
+/// Returns the byte offset where `name` fails zone-name validation, or `None` when valid.
+@inline
+priv fn invalid_zone_name_offset(name: str) -> Option<u64> {
+    let n: u64 = name.len()
+    if n == 0u64 {
+        return .Some(0u64)
+    }
+    if n > MAX_ZONE_NAME_LEN {
+        return .Some(MAX_ZONE_NAME_LEN)
+    }
+    if n >= 24u64 {
+        return invalid_zone_name_long(name)
+    }
+    let seg_start: u64 = 0u64
+    for i in 0u64..=n {
+        if i == n || name.byte(i) == '/' {
+            let seg_len: u64 = i - seg_start
+            if seg_len == 0u64 {
+                return .Some(seg_start)
+            }
+            if seg_len == 1u64 && name.byte(seg_start) == '.' {
+                return .Some(seg_start)
+            }
+            if seg_len == 2u64 && name.byte(seg_start) == '.' && name.byte(seg_start + 1u64) == '.' {
+                return .Some(seg_start)
+            }
+            seg_start = i + 1u64
+        } else {
+            let b: u8 = name.byte(i)
+            if b < 0x20u8 || b > 0x7eu8 || b == '\\' || b == ':' {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `name` is a safe relative zone name: non-empty, at most 255 bytes, printable
+/// ASCII without `\` or `:`, no leading/trailing `/`, no empty segment, and no `.` or `..` segment.
+pub fn is_valid_zone_name(name: str) -> bool {
+    invalid_zone_name_offset(name) is .None
+}
+
+/// Loads and parses `<dir>/<name>` using [[std.sys.Fs.read_regular_bounded_nofollow]], capped at
+/// [[MAX_TZIF_BYTES]].
+///
+/// Fails with [[TzErrorKind.InvalidZoneName]] before touching the filesystem when `name` fails
+/// [[is_valid_zone_name]]. Because the final path component is opened without following symbolic
+/// links (`O_NOFOLLOW`), alias symlinks in a zoneinfo tree (such as `UTC -> Etc/UTC` on some Linux
+/// distributions) fail with [[std.sys.IoError]]; pass the canonical zone name or read the file with
+/// an explicit symlink policy and call [[TimeZone.parse]].
+pub fn load_from_dir(dir: str, name: str) -> TimeZone needs { std.sys.Fs } fails { TzError, std.sys.IoError } {
+    if invalid_zone_name_offset(name) is .Some(offset) {
+        fail TzError { kind: .InvalidZoneName, offset }
+    }
+    let path: str = std.path.join(dir, name)
+    let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TZIF_BYTES)?
+    TimeZone.parse(raw.view_of())?
+}
+
+/// Loads and parses a named time zone from [[DEFAULT_ZONEINFO_DIR]] (`"/usr/share/zoneinfo"`).
+pub fn load_system(name: str) -> TimeZone needs { std.sys.Fs } fails { TzError, std.sys.IoError } {
+    load_from_dir(DEFAULT_ZONEINFO_DIR, name)?
+}

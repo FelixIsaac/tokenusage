@@ -1,0 +1,348 @@
+/// Reads one line of a Claude Code session log. The rules, field names and fallbacks match
+/// `parse_claude_usage_line_records` in the Rust version.
+namespace tu
+
+const HAS_HASH: u8 = 1u8
+const FAST: u8 = 2u8
+const HAS_COST: u8 = 4u8
+
+/// One request to a model. `model` is an index into the names of the file it came from.
+@derive(Copy)
+struct Ev {
+    ts: i64, hash: u64, cost: f64,
+    inp: u32, cw: u32, cr: u32, out: u32, rs: u32, h1: u32,
+    model: u16, flags: u8,
+}
+
+@inline
+fn Ev.total(e: Ev) -> u64 { e.inp.to_u64() + e.cw.to_u64() + e.cr.to_u64() + e.out.to_u64() }
+
+/// Lexicographic order of what a snapshot of a request knows; the highest is the final one.
+/// See `merge_claude_snapshot` in the Rust version.
+priv fn newer(a: Ev, b: Ev) -> bool {
+    if a.out != b.out { return a.out > b.out }
+    let ca: u64 = a.cr.to_u64() + a.cw.to_u64()
+    let cb: u64 = b.cr.to_u64() + b.cw.to_u64()
+    if ca != cb { return ca > cb }
+    if a.cr != b.cr { return a.cr > b.cr }
+    if a.inp != b.inp { return a.inp > b.inp }
+    a.rs > b.rs
+}
+
+/// `held` after seeing another snapshot of the same request.
+fn Ev.merge(held: Ev, src: Ev) -> Ev {
+    let wins: bool = newer(src, held)
+    let h1: u32 = if src.cw == held.cw { if src.h1 > held.h1 { src.h1 } else { held.h1 } }
+        else if wins { src.h1 } else { held.h1 }
+    let out: Ev = held
+    if wins { out.inp = src.inp; out.cw = src.cw; out.cr = src.cr; out.out = src.out; out.rs = src.rs }
+    out.h1 = h1
+    if (src.flags & HAS_COST) != 0u8 && ((held.flags & HAS_COST) == 0u8 || src.cost > held.cost) {
+        out.cost = src.cost
+        out.flags = out.flags | HAS_COST
+    }
+    out
+}
+
+/// The model names of one file, in the order they appear.
+struct Names { list: Vec<str> }
+
+fn Names.id(mut n: Names, name: [u8]) -> u16 {
+    for i: u64 in 0..n.list.len() {
+        let have: [u8] = n.list[i]
+        if std.bytes.eq(have, name) { return i.to_u16() }
+    }
+    n.list.push(try { std.bytes.to_str(name)? } catch { std.Malformed { .. } => "unknown" })
+    (n.list.len() - 1u64).to_u16()
+}
+
+@derive(Copy)
+priv struct Counts {
+    inp: Option<u64> = .None, inp2: Option<u64> = .None,
+    cw: Option<u64> = .None, cw2: Option<u64> = .None,
+    cr: Option<u64> = .None, cr2: Option<u64> = .None, cd: Option<u64> = .None, cd2: Option<u64> = .None,
+    out: Option<u64> = .None, out2: Option<u64> = .None,
+    rs: Option<u64> = .None, rs2: Option<u64> = .None, rs3: Option<u64> = .None,
+}
+
+/// Stores a token count when `key` names one.
+priv fn Counts.read(mut c: Counts, d: [u8], key: Span, at: u64) {
+    let k: [u8] = d[key.a..key.b]
+    if k.len < 11u64 { return }
+    if std.bytes.eq(k, b"input_tokens") { c.inp = count_at(d, at) }
+    else if std.bytes.eq(k, b"cache_creation_input_tokens") { c.cw = count_at(d, at) }
+    else if std.bytes.eq(k, b"cache_read_input_tokens") { c.cr = count_at(d, at) }
+    else if std.bytes.eq(k, b"output_tokens") { c.out = count_at(d, at) }
+    else if std.bytes.eq(k, b"reasoning_output_tokens") { c.rs = count_at(d, at) }
+    else if std.bytes.eq(k, b"inputTokens") { c.inp2 = count_at(d, at) }
+    else if std.bytes.eq(k, b"outputTokens") { c.out2 = count_at(d, at) }
+    else if std.bytes.eq(k, b"cacheCreationInputTokens") { c.cw2 = count_at(d, at) }
+    else if std.bytes.eq(k, b"cacheReadInputTokens") { c.cr2 = count_at(d, at) }
+    else if std.bytes.eq(k, b"cached_input_tokens") { c.cd = count_at(d, at) }
+    else if std.bytes.eq(k, b"cachedInputTokens") { c.cd2 = count_at(d, at) }
+    else if std.bytes.eq(k, b"reasoningOutputTokens") { c.rs2 = count_at(d, at) }
+}
+
+@inline
+priv fn first_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+@inline
+priv fn small(n: Option<u64>) -> u32 {
+    let v: u64 = n ?? 0u64
+    if v > 0xffff_ffffu64 { 0xffff_ffffu32 } else { v.to_u32() }
+}
+
+priv struct Usage {
+    n: Counts = Counts {}, h1: u64 = 0u64, fast: bool = false,
+    model: Option<Span> = .None, steps: u64 = BAD,
+}
+
+/// The number under `name` in the object at `at`.
+priv fn count_in(d: [u8], at: u64, name: [u8]) -> Option<u64> {
+    let .Some(o) = Obj.open(d, at) else { return .None }
+    let got: Option<u64> = .None
+    while o.next(d) is .Some(k) {
+        if is_word(d, k, name) { got = count_at(d, o.i) }
+        let e: u64 = skip_value(d, o.i)
+        o.done(e)
+        if o.bad { return .None }
+    }
+    got
+}
+
+/// Reads the usage object at `at`. `.None` when it is not an object or is malformed.
+priv fn read_usage(d: [u8], at: u64) -> Option<Usage> {
+    let .Some(o) = Obj.open(d, at) else { return .None }
+    let u: Usage = Usage {}
+    while o.next(d) is .Some(k) {
+        let v: u64 = o.i
+        if is_word(d, k, b"cache_creation") { u.h1 = count_in(d, v, b"ephemeral_1h_input_tokens") ?? 0u64 }
+        else if is_word(d, k, b"speed") {
+            if string_at(d, v) is .Some(s) { u.fast = is_word(d, s, b"fast") }
+        }
+        else if is_word(d, k, b"model") { u.model = string_at(d, v) }
+        else if is_word(d, k, b"iterations") { u.steps = v }
+        else if is_word(d, k, b"output_tokens_details") { u.n.rs3 = count_in(d, v, b"reasoning_tokens") }
+        else { u.n.read(d, k, v) }
+        let e: u64 = skip_value(d, v)
+        o.done(e)
+    }
+    if o.bad { .None } else { .Some(u) }
+}
+
+/// Milliseconds since 1970 for an RFC 3339 string or a number of seconds or milliseconds.
+priv fn time_at(d: [u8], at: u64) -> Option<i64> {
+    if string_at(d, at) is .Some(s) {
+        let t: str = try { std.bytes.to_str(d[s.a..s.b])? } catch { std.Malformed { .. } => return .None }
+        return try { Option.Some(std.time.parse_rfc3339(t)?.ns.div_euclid(1_000_000i64)) }
+            catch { std.Malformed { .. } => Option.None }
+    }
+    let .Some(n) = count_at(d, at) else { return .None }
+    if n == 0u64 { return .None }
+    .Some(if n > 10_000_000_000u64 { n.to_i64() } else { n.to_i64() * 1000i64 })
+}
+
+@inline @overflow(wrap)
+priv fn fnv(from: u64, bytes: [u8]) -> u64 {
+    let h: u64 = from
+    for i: u64 in 0..bytes.len { h = (h ^ bytes[i].to_u64()) * 0x100000001b3u64 }
+    h
+}
+
+/// The name in `s` without spaces around it, or `.None` when it names no real model.
+priv fn model_name(d: [u8], s: Option<Span>) -> Option<Span> {
+    let .Some(r) = s else { return .None }
+    while r.a < r.b && d[r.a] == 32u8 { r.a = r.a + 1u64 }
+    while r.b > r.a && d[r.b - 1u64] == 32u8 { r.b = r.b - 1u64 }
+    if r.a == r.b || is_word(d, r, b"<synthetic>") { .None } else { .Some(r) }
+}
+
+priv struct Message {
+    id: Option<Span> = .None, model: Option<Span> = .None, usage: u64 = BAD,
+    ts: Option<i64> = .None, made: Option<i64> = .None, meta: Option<Span> = .None,
+}
+
+priv fn string_in(d: [u8], at: u64, name: [u8]) -> Option<Span> {
+    let .Some(o) = Obj.open(d, at) else { return .None }
+    let got: Option<Span> = .None
+    while o.next(d) is .Some(k) {
+        if is_word(d, k, name) { got = string_at(d, o.i) }
+        let e: u64 = skip_value(d, o.i)
+        o.done(e)
+        if o.bad { return .None }
+    }
+    got
+}
+
+/// Reads the message object and says where it ended ([[BAD]] when malformed).
+priv fn read_message(d: [u8], at: u64, mut m: Message) -> u64 {
+    let .Some(o) = Obj.open(d, at) else { return skip_value(d, at) }
+    while o.next(d) is .Some(k) {
+        let v: u64 = o.i
+        if is_word(d, k, b"id") { m.id = string_at(d, v) }
+        else if is_word(d, k, b"model") { m.model = string_at(d, v) }
+        else if is_word(d, k, b"usage") { if d[v] == 123u8 { m.usage = v } }
+        else if is_word(d, k, b"timestamp") { m.ts = time_at(d, v) }
+        else if is_word(d, k, b"created_at") { m.made = time_at(d, v) }
+        else if is_word(d, k, b"metadata") { m.meta = string_in(d, v, b"model") }
+        let e: u64 = skip_value(d, v)
+        o.done(e)
+    }
+    if o.bad { BAD } else { o.i }
+}
+
+/// Appends the requests that line `d` records to `out`.
+fn read_claude_line(d: [u8], mut names: Names, mut out: Vec<Ev>) {
+    let .Some(o) = Obj.open(d, skip_space(d, 0u64)) else { return }
+    let m: Message = Message {}
+    let ts: Option<i64> = .None
+    let made: Option<i64> = .None
+    let made2: Option<i64> = .None
+    let msg_id: Option<Span> = .None
+    let req: Option<Span> = .None
+    let req2: Option<Span> = .None
+    let model: Option<Span> = .None
+    let payload: Option<Span> = .None
+    let usage_at: u64 = BAD
+    let cost: f64 = -1.0f64
+    let n: Counts = Counts {}
+    while o.next(d) is .Some(k) {
+        let v: u64 = o.i
+        let end: u64 = BAD
+        if is_word(d, k, b"message") { end = read_message(d, v, mut m) }
+        else {
+            if is_word(d, k, b"type") {
+                if string_at(d, v) is .Some(s) { if !is_word(d, s, b"assistant") { return } }
+            }
+            else if is_word(d, k, b"timestamp") { ts = time_at(d, v) }
+            else if is_word(d, k, b"created_at") { made = time_at(d, v) }
+            else if is_word(d, k, b"createdAt") { made2 = time_at(d, v) }
+            else if is_word(d, k, b"messageId") { msg_id = string_at(d, v) }
+            else if is_word(d, k, b"requestId") { req = string_at(d, v) }
+            else if is_word(d, k, b"request_id") { req2 = string_at(d, v) }
+            else if is_word(d, k, b"model") { model = string_at(d, v) }
+            else if is_word(d, k, b"payload") { payload = string_in(d, v, b"model") }
+            else if is_word(d, k, b"usage") { if d[v] == 123u8 { usage_at = v } }
+            else if is_word(d, k, b"costUSD") {
+                let e: u64 = skip_value(d, v)
+                if e != BAD && d[v] != 110u8 {
+                    cost = try { std.parse.f64(std.bytes.to_str(d[v..e])?)? } catch { std.Malformed { .. } => -1.0f64 }
+                }
+            }
+            else { n.read(d, k, v) }
+            end = skip_value(d, v)
+        }
+        o.done(end)
+    }
+    if o.bad || skip_space(d, o.i) != d.len { return }
+
+    if ts is .None { ts = made }
+    if ts is .None { ts = made2 }
+    if ts is .None { ts = m.ts }
+    if ts is .None { ts = m.made }
+    let .Some(when) = ts else { return }
+
+    let u: Usage = Usage {}
+    let at: u64 = if m.usage != BAD { m.usage } else { usage_at }
+    if at != BAD {
+        let .Some(got) = read_usage(d, at) else { return }
+        u = move got
+    }
+    let named: Option<Span> = m.model
+    if named is .None { named = u.model }
+    if named is .None { named = model }
+    if named is .None { named = payload }
+    if named is .None { named = m.meta }
+    let .Some(name) = model_name(d, named) else { return }
+
+    let read: Option<u64> = first_of(first_of(u.n.cr, u.n.cr2), first_of(u.n.cd, u.n.cd2))
+    let ev: Ev = Ev {
+        ts: when, hash: 0u64, cost: 0.0f64,
+        inp: small(first_of(first_of(u.n.inp, u.n.inp2), first_of(n.inp, n.inp2))),
+        cw: small(first_of(first_of(u.n.cw, u.n.cw2), first_of(n.cw, n.cw2))),
+        cr: small(first_of(read, first_of(first_of(n.cr, n.cr2), first_of(n.cd, n.cd2)))),
+        out: small(first_of(first_of(u.n.out, u.n.out2), first_of(n.out, n.out2))),
+        rs: small(first_of(first_of(u.n.rs, u.n.rs2), u.n.rs3)),
+        h1: small(.Some(u.h1)), model: 0u16, flags: 0u8,
+    }
+    if ev.total() == 0u64 { return }
+    if u.fast { ev.flags = ev.flags | FAST }
+
+    let id: Option<Span> = if m.id is .Some(_) { m.id } else { msg_id }
+    let rq: Option<Span> = if req is .Some(_) { req } else { req2 }
+    let base: u64 = 0xcbf29ce484222325u64
+    let hashed: bool = (id is .Some(_)) || (rq is .Some(_))
+    if hashed {
+        if id is .Some(s) { base = fnv(base, d[s.a..s.b]) }
+        base = fnv(base, b":")
+        if rq is .Some(s) { base = fnv(base, d[s.a..s.b]) }
+        ev.hash = base
+        ev.flags = ev.flags | HAS_HASH
+    }
+    ev.model = names.id(d[name.a..name.b])
+    let shared: u8 = ev.flags
+    if cost >= 0.0f64 { ev.cost = cost; ev.flags = ev.flags | HAS_COST }
+    out.push(ev)
+
+    if u.steps != BAD && d[u.steps] == 91u8 { read_advisors(d, u.steps, when, base, shared, mut names, mut out) }
+}
+
+/// Requests an advisor model made inside this one: `iterations` entries of type `advisor_message`.
+priv fn read_advisors(d: [u8], at: u64, when: i64, base: u64, flags: u8, mut names: Names, mut out: Vec<Ev>) {
+    let i: u64 = skip_space(d, at + 1u64)
+    let idx: u64 = 0u64
+    while i < d.len && d[i] != 93u8 {
+        let kind: Option<Span> = string_in(d, i, b"type")
+        let advisor: bool = if kind is .Some(s) { is_word(d, s, b"advisor_message") } else { false }
+        if advisor {
+            if read_usage(d, i) is .Some(u) {
+                if model_name(d, u.model) is .Some(name) {
+                    let ev: Ev = Ev {
+                        ts: when, hash: 0u64, cost: 0.0f64,
+                        inp: small(u.n.inp), cw: small(u.n.cw), cr: small(u.n.cr), out: small(u.n.out),
+                        rs: small(u.n.rs), h1: small(.Some(u.h1)), model: 0u16, flags,
+                    }
+                    if ev.total() > 0u64 {
+                        if (flags & HAS_HASH) != 0u8 { ev.hash = fnv(fnv(base, b":advisor:"), "$idx") }
+                        ev.model = names.id(d[name.a..name.b])
+                        out.push(ev)
+                    }
+                }
+            }
+        }
+        let e: u64 = skip_value(d, i)
+        if e == BAD { return }
+        i = skip_space(d, e)
+        if i < d.len && d[i] == 44u8 { i = skip_space(d, i + 1u64) }
+        idx = idx + 1u64
+    }
+}
+
+/// Reads whole lines of `d` from byte `from` and says where the last one ended. Repeats of a
+/// request already in `out` are merged into it; `seen` maps request hashes to places in `out`.
+fn read_claude_text(d: [u8], from: u64, mut names: Names, mut seen: Map<u64, u32>, mut out: Vec<Ev>) {
+    let i: u64 = from
+    let fresh: Vec<Ev> = []
+    while i < d.len {
+        // Most of a log is tool output, so jump straight to the next line that mentions usage.
+        let hit: u64 = std.bytes.find(d, i, d.len, b"\"usage\"")
+        if hit >= d.len { break }
+        let start: u64 = hit
+        while start > i && d[start - 1u64] != 10u8 { start = start - 1u64 }
+        let end: u64 = std.bytes.find_byte(d, hit, d.len, 10u8)
+        fresh.clear()
+        read_claude_line(d[start..end], mut names, mut fresh)
+        for k: u64 in 0..fresh.len() {
+            let ev: Ev = fresh[k]
+            if (ev.flags & HAS_HASH) != 0u8 {
+                if seen.lookup(ev.hash) is .Some(p) {
+                    out[p.to_u64()] = out[p.to_u64()].merge(ev)
+                    continue
+                }
+                seen.insert(ev.hash, out.len().to_u32())
+            }
+            out.push(ev)
+        }
+        i = end + 1u64
+    }
+}

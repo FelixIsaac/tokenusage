@@ -1,0 +1,704 @@
+/// Path matching, rule evaluation, and ignore-verdict queries for `ignore.blood`.
+namespace walk
+
+/// Computes the two 64-bit Bloom masks from already-loaded (and folded) endpoint bytes and length.
+@inline
+@overflow(wrap)
+priv fn bloom_bits_pair(c0b: u8, c1b: u8, len: u64) -> (u64, u64) {
+    let c0: u64 = c0b.to_u64()
+    let c1: u64 = c1b.to_u64()
+    let h0: u64 = ((c0 * 37u64) ^ (c1 * 17u64) ^ (len * 13u64)) & 63u64
+    let h1: u64 = ((c0 * 7u64) ^ (c1 * 53u64) ^ (len * 29u64) ^ (c0 >> 2u64)) & 63u64
+    (1u64 << h0, 1u64 << h1)
+}
+
+/// Computes the two 64-bit Bloom filter masks for non-empty byte slice `s[lo..hi]`.
+@inline
+@overflow(wrap)
+priv fn bloom_bits(s: [u8], lo: u64, hi: u64, case_mode: CaseMode) -> (u64, u64) {
+    let fold: bool = case_mode is CaseMode.Insensitive
+    let c0b: u8 = if fold { std.text.ascii_lower(s[lo]) } else { s[lo] }
+    let c1b: u8 = if fold { std.text.ascii_lower(s[hi - 1u64]) } else { s[hi - 1u64] }
+    bloom_bits_pair(c0b, c1b, hi - lo)
+}
+
+@inline
+@overflow(wrap)
+priv fn path_bytes_eq_in(flavor: std.path.PathFlavor, a: [u8], ao: u64, b: [u8], bo: u64, len: u64, case_mode: CaseMode) -> bool {
+    match flavor {
+        .Posix => {
+            if !(case_mode is CaseMode.Insensitive) { std.bytes.eq(a[ao..ao + len], b[bo..bo + len]) }
+            else { bytes_eq_ci(a, ao, b, bo, len) }
+        },
+        .Windows => {
+            for i in 0u64..len {
+                let ca: u8 = a[ao + i]
+                let cb: u8 = b[bo + i]
+                if !byte_eq(ca, cb, case_mode) && !((ca == 47u8 || ca == 92u8) && (cb == 47u8 || cb == 92u8)) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+/// Whether literal segment sequence `pat[po..po+plen]` (non-empty, not starting/ending with `/`)
+/// occurs in `text[ts..te]` bounded by `ts`/separator on the left and `te`/separator on the right.
+@overflow(wrap)
+priv fn has_seg_seq_in(
+    flavor: std.path.PathFlavor, text: [u8], ts: u64, te: u64, pat: [u8], po: u64, plen: u64, last_b: u8, case_mode: CaseMode,
+) -> bool {
+    if te <= ts || te - ts < plen || plen == 0u64 { return false }
+    let pos: u64 = ts + plen - 1u64
+    let fold: bool = case_mode is CaseMode.Insensitive
+    let last_lo: u8 = if fold { std.text.ascii_lower(last_b) } else { last_b }
+    while pos < te {
+        let hit: u64 = find_byte_ci(text, pos, te, last_lo, fold)
+        if hit >= te { return false }
+        let end: u64 = hit + 1u64
+        if (end == te || std.path.is_sep_in(flavor, text[end]))
+            && (end - plen == ts || std.path.is_sep_in(flavor, text[end - plen - 1u64]))
+            && (plen == 1u64 || path_bytes_eq_in(flavor, pat, po, text, end - plen, plen, case_mode)) { return true }
+        pos = end
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn base_sub_in(flavor: std.path.PathFlavor, base: [u8], rel: [u8], case_mode: CaseMode) -> u64 {
+    if base.len == 0u64 { return 0u64 }
+    if rel.len > base.len
+        && std.path.is_sep_in(flavor, rel[base.len])
+        && path_bytes_eq_in(flavor, rel, 0u64, base, 0u64, base.len, case_mode)
+    {
+        base.len + 1u64
+    } else {
+        rel.len + 1u64
+    }
+}
+
+priv fn base_sub(base: [u8], rel: [u8], case_mode: CaseMode) -> u64 {
+    base_sub_in(std.path.host_flavor(), base, rel, case_mode)
+}
+
+/// Computes `base_sub(base, "$parent_rel/$name")` under `flavor` without allocating the joined
+/// buffer. Under `PathFlavor.Windows`, `'/'` and `'\\'` match equivalently; under `PathFlavor.Posix`,
+/// only `'/'` acts as a separator so literal backslashes stay untouched. `CaseMode.Insensitive`
+/// compares the base prefix ASCII-case-insensitively so `add("Sub", ...)` matches a walked `sub`
+/// directory.
+@overflow(wrap)
+priv fn base_sub_parent_in(flavor: std.path.PathFlavor, base: [u8], parent_rel: [u8], case_mode: CaseMode) -> u64 {
+    let blen: u64 = base.len
+    if blen == 0u64 { return 0u64 }
+    let plen: u64 = parent_rel.len
+    if plen < blen { return NO_SUB }
+    if plen == blen {
+        if path_bytes_eq_in(flavor, parent_rel, 0u64, base, 0u64, blen, case_mode) { blen + 1u64 } else { NO_SUB }
+    } else if std.path.is_sep_in(flavor, parent_rel[blen]) && path_bytes_eq_in(flavor, parent_rel, 0u64, base, 0u64, blen, case_mode) {
+        blen + 1u64
+    } else {
+        NO_SUB
+    }
+}
+
+@overflow(wrap)
+priv fn eval_raw_rules_full(
+    ig: Ignore, rel: [u8], leaf: u64, kind: EntryKind, mut best: u64, mut state: bool, mut anc_buf: std.bytes.Bytes,
+) {
+    let k: u64 = ig.raw_rules.len()
+    while k > 0u64 {
+        k -= 1u64
+        let rr: RawRule = ig.raw_rules[k]
+        if rr.score <= best { continue }
+        if (rr.score & SCORE_SEQ_MASK) <= ig.git_floor && rr.is_git { continue }
+        if rr.dir_only && !(kind is EntryKind.Dir) { continue }
+        let pat: [u8] = rr.pattern.view_of()
+        let hit: bool = if rr.is_anc {
+            if rr.anchored {
+                match_ancestor_anchored_into(pat, ig.bases[rr.base].view_of(), rel, ig.case_mode, mut anc_buf)
+            } else {
+                leaf_seg_fast(pat, 0u64, pat.len, rel, leaf, rel.len, ig.case_mode)
+            }
+        } else {
+            let sub: u64 = base_sub(ig.bases[rr.base].view_of(), rel, ig.case_mode)
+            if sub > rel.len { false }
+            else if rr.anchored { glob_at_plain(pat, 0u64, rel, sub, ig.case_mode) }
+            else { leaf_seg_fast(pat, 0u64, pat.len, rel, leaf, rel.len, ig.case_mode) }
+        }
+        if hit { best = rr.score; state = !rr.negated }
+    }
+}
+
+@overflow(wrap)
+priv fn eval_raw_rules_entry_in(
+    flavor: std.path.PathFlavor,
+    ig: Ignore, git_floor: u64, parent_rel: [u8], name: [u8], kind: EntryKind,
+    mut best: u64, mut state: bool, mut scratch: EntryScratch,
+) {
+    let k: u64 = ig.raw_rules.len()
+    while k > 0u64 {
+        k -= 1u64
+        let rr: RawRule = ig.raw_rules[k]
+        if rr.score <= best { continue }
+        if (rr.score & SCORE_SEQ_MASK) <= git_floor && rr.is_git { continue }
+        if rr.dir_only && !(kind is EntryKind.Dir) { continue }
+        let pat: [u8] = rr.pattern.view_of()
+        let hit: bool = if !rr.anchored {
+            if rr.is_anc {
+                leaf_seg_fast(pat, 0u64, pat.len, name, 0u64, name.len, ig.case_mode)
+            } else {
+                let sub: u64 = base_sub_parent_in(flavor, ig.bases[rr.base].view_of(), parent_rel, ig.case_mode)
+                sub != NO_SUB && leaf_seg_fast(pat, 0u64, pat.len, name, 0u64, name.len, ig.case_mode)
+            }
+        } else if parent_rel.len == 0u64 {
+            if rr.is_anc {
+                match_ancestor_anchored_into(pat, ig.bases[rr.base].view_of(), name, ig.case_mode, mut scratch.anc_buf)
+            } else {
+                let sub: u64 = base_sub_in(flavor, ig.bases[rr.base].view_of(), name, ig.case_mode)
+                sub <= name.len && glob_at_plain(pat, 0u64, name, sub, ig.case_mode)
+            }
+        } else {
+            if !scratch.ready {
+                fill_joined_rel_in(flavor, mut scratch.buf, parent_rel, name)
+                scratch.ready = true
+            }
+            let full: [u8] = scratch.buf.view_of()
+            if rr.is_anc {
+                match_ancestor_anchored_into(pat, ig.bases[rr.base].view_of(), full, ig.case_mode, mut scratch.anc_buf)
+            } else {
+                let sub: u64 = base_sub_in(flavor, ig.bases[rr.base].view_of(), full, ig.case_mode)
+                sub <= full.len && glob_at_plain(pat, 0u64, full, sub, ig.case_mode)
+            }
+        }
+        if hit { best = rr.score; state = !rr.negated }
+    }
+}
+
+@overflow(wrap)
+priv fn contains_range_hint(text: [u8], ts: u64, te: u64, pat: [u8], po: u64, plen: u64, last_b: u8, mode: CaseMode) -> bool {
+    if te - ts < plen { return false }
+    let fold: bool = mode is CaseMode.Insensitive
+    let first_b: u8 = if fold { std.text.ascii_lower(pat[po]) } else { pat[po] }
+    let pos: u64 = ts + plen - 1u64
+    while pos < te {
+        let hit: u64 = find_byte_ci(text, pos, te, last_b, fold)
+        if hit >= te { return false }
+        let st: u64 = hit + 1u64 - plen
+        let f: u8 = if fold { std.text.ascii_lower(text[st]) } else { text[st] }
+        if plen == 1u64 || (f == first_b && (plen == 2u64 || (if !fold { std.bytes.eq(pat[po..po + plen], text[st..st + plen]) } else { bytes_eq_ci(pat, po, text, st, plen) }))) { return true }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// Checks whether a leaf-only rule (`match_kind <= MK_LEAF_GLOB`) matches `text[ls..le]`.
+@overflow(wrap)
+priv fn match_leaf_rule(ig: Ignore, idx: u64, m: RuleMeta, text: [u8], ls: u64, le: u64) -> bool {
+    let mk: u8 = m.match_kind
+    if mk == MK_ALWAYS { return true }
+    let llen: u64 = le - ls
+    let mode: CaseMode = ig.case_mode
+    let fold: bool = mode is CaseMode.Insensitive
+    if mk == MK_LEAF_SUFFIX {
+        let slen: u64 = m.s_len.to_u64()
+        if llen < slen || (if fold { std.text.ascii_lower(text[le - 1u64]) } else { text[le - 1u64] }) != m.hint { return false }
+        let pb: [u8] = ig.rules[idx].pattern; let so: u64 = m.s_off.to_u64()
+        return slen == 1u64 || (if !fold { std.bytes.eq(pb[so..so + slen], text[le - slen..le]) } else { bytes_eq_ci(pb, so, text, le - slen, slen) })
+    }
+    if mk == MK_LEAF_PREFIX {
+        let plen: u64 = m.p_len.to_u64()
+        if llen < plen || (if fold { std.text.ascii_lower(text[ls]) } else { text[ls] }) != m.hint { return false }
+        let pb: [u8] = ig.rules[idx].pattern; let po: u64 = m.p_off.to_u64()
+        return plen == 1u64 || (if !fold { std.bytes.eq(pb[po..po + plen], text[ls..ls + plen]) } else { bytes_eq_ci(pb, po, text, ls, plen) })
+    }
+    if mk == MK_LEAF_AFFIX {
+        let plen: u64 = m.p_len.to_u64(); let slen: u64 = m.s_len.to_u64()
+        if llen < plen + slen || (if fold { std.text.ascii_lower(text[ls]) } else { text[ls] }) != m.hint { return false }
+        let pb: [u8] = ig.rules[idx].pattern; let po: u64 = m.p_off.to_u64(); let so: u64 = m.s_off.to_u64()
+        return if !fold { std.bytes.eq(pb[po..po + plen], text[ls..ls + plen]) && std.bytes.eq(pb[so..so + slen], text[le - slen..le]) }
+            else { bytes_eq_ci(pb, po, text, ls, plen) && bytes_eq_ci(pb, so, text, le - slen, slen) }
+    }
+    if mk == MK_LEAF_CONTAINS {
+        return contains_range_hint(text, ls, le, ig.rules[idx].pattern, m.p_off.to_u64(), m.p_len.to_u64(), m.hint, mode)
+    }
+    let po: u64 = m.p_off.to_u64()
+    leaf_seg_fast(ig.rules[idx].pattern, po, po + m.p_len.to_u64(), text, ls, le, mode)
+}
+
+@overflow(wrap)
+priv fn match_ancestor_lit(pat: str, prefix: [u8], rel: [u8]) -> bool {
+    let plen: u64 = prefix.len
+    if pat.len != plen + 1u64 + rel.len || pat.byte(plen) != '/' { return false }
+    bytes_eq_exact(pat, 0u64, prefix, 0u64, plen) && bytes_eq_exact(pat, plen + 1u64, rel, 0u64, rel.len)
+}
+
+@overflow(wrap)
+priv fn match_ancestor_prefix(pat: str, p_len: u64, prefix: [u8], rel: [u8]) -> bool {
+    let total: u64 = prefix.len + 1u64 + rel.len
+    if total <= p_len { return false }
+    if p_len == prefix.len {
+        return bytes_eq_exact(pat, 0u64, prefix, 0u64, p_len)
+    }
+    if p_len < prefix.len {
+        return prefix[p_len] == 47u8 && bytes_eq_exact(pat, 0u64, prefix, 0u64, p_len)
+    }
+    let rem: u64 = p_len - prefix.len - 1u64
+    pat.byte(prefix.len) == '/' && rel[rem] == 47u8
+        && bytes_eq_exact(pat, 0u64, prefix, 0u64, prefix.len)
+        && bytes_eq_exact(pat, prefix.len + 1u64, rel, 0u64, rem)
+}
+
+/// Evaluates rule `idx` against full relative byte path `rel` with precomputed `leaf` under `flavor`.
+@overflow(wrap)
+priv fn eval_rule_in(
+    flavor: std.path.PathFlavor,
+    ig: Ignore, idx: u64, m: RuleMeta, rel: [u8], leaf: u64, kind: EntryKind, mut best: u64, mut state: bool,
+    mut anc_buf: std.bytes.Bytes,
+) {
+    if m.score <= best { return }
+    if (m.score & SCORE_SEQ_MASK) <= ig.git_floor && (m.flags & FLAG_IS_GIT_TIER) != 0u8 { return }
+    if (m.flags & FLAG_DIR_ONLY) != 0u8 && !(kind is EntryKind.Dir) { return }
+    let mk: u8 = m.match_kind
+    let is_anc: bool = (m.flags & FLAG_IS_ANCESTOR) != 0u8
+    let eff_anc: bool = (m.flags & FLAG_EFF_ANCHORED) != 0u8
+    if mk <= MK_LEAF_GLOB {
+        if is_anc {
+            if eff_anc { return }
+            if !match_leaf_rule(ig, idx, m, rel, leaf, rel.len) { return }
+        } else {
+            if !match_leaf_rule(ig, idx, m, rel, leaf, rel.len) { return }
+            let sub: u64 = if (m.flags & FLAG_EMPTY_BASE) != 0u8 { 0u64 } else { base_sub_in(flavor, ig.bases[m.base].view_of(), rel, ig.case_mode) }
+            if sub > rel.len || (eff_anc && leaf != sub) { return }
+        }
+        best = m.score
+        state = (m.flags & FLAG_NEGATED) == 0u8
+        return
+    }
+    let fold: bool = ig.case_mode is CaseMode.Insensitive
+    let hit: bool = if is_anc {
+        let base: [u8] = ig.bases[m.base].view_of()
+        if (m.flags & FLAG_HAS_FIRST_HINT) != 0u8 && (base.len == 0u64 || (if fold { std.text.ascii_lower(base[0u64]) } else { base[0u64] }) != m.hint) {
+            false
+        } else if !fold && mk == MK_PATH_LIT {
+            match_ancestor_lit(ig.rules[idx].pattern, base, rel)
+        } else if !fold && mk == MK_PATH_PREFIX {
+            match_ancestor_prefix(ig.rules[idx].pattern, m.p_len.to_u64(), base, rel)
+        } else {
+            match_ancestor_anchored_into(ig.rules[idx].pattern, base, rel, ig.case_mode, mut anc_buf)
+        }
+    } else {
+        let sub: u64 = if (m.flags & FLAG_EMPTY_BASE) != 0u8 { 0u64 } else { base_sub_in(flavor, ig.bases[m.base].view_of(), rel, ig.case_mode) }
+        if sub > rel.len {
+            false
+        } else if (m.flags & FLAG_HAS_FIRST_HINT) != 0u8 && (sub >= rel.len || (if fold { std.text.ascii_lower(rel[sub]) } else { rel[sub] }) != m.hint) {
+            false
+        } else if mk == MK_PATH_LIT {
+            let plen: u64 = m.p_len.to_u64()
+            rel.len - sub == plen && path_bytes_eq_in(flavor, ig.rules[idx].pattern, 0u64, rel, sub, plen, ig.case_mode)
+        } else if mk == MK_PATH_PREFIX {
+            let plen: u64 = m.p_len.to_u64()
+            rel.len - sub > plen
+                && std.path.is_sep_in(flavor, rel[sub + plen])
+                && path_bytes_eq_in(flavor, ig.rules[idx].pattern, 0u64, rel, sub, plen, ig.case_mode)
+        } else if mk == MK_PATH_CONTAINS {
+            let par_end: u64 = if flavor is .Posix {
+                if leaf > sub { leaf - 1u64 } else { sub }
+            } else {
+                let k: u64 = rel.len
+                while k > sub && !std.path.is_sep_in(flavor, rel[k - 1u64]) { k = k - 1u64 }
+                if k > sub { k - 1u64 } else { sub }
+            }
+            has_seg_seq_in(flavor, rel, sub, par_end, ig.rules[idx].pattern, m.p_off.to_u64(), m.p_len.to_u64(), m.hint, ig.case_mode)
+        } else {
+            glob_at_plain(ig.rules[idx].pattern, 0u64, rel, if eff_anc { sub } else { leaf }, ig.case_mode)
+        }
+    }
+    if hit { best = m.score; state = (m.flags & FLAG_NEGATED) == 0u8 }
+}
+
+priv fn eval_rule(
+    ig: Ignore, idx: u64, m: RuleMeta, rel: [u8], leaf: u64, kind: EntryKind, mut best: u64, mut state: bool,
+    mut anc_buf: std.bytes.Bytes,
+) {
+    eval_rule_in(std.path.host_flavor(), ig, idx, m, rel, leaf, kind, mut best, mut state, mut anc_buf)
+}
+
+@overflow(wrap)
+priv fn Ignore.scan_chain(
+    ig: Ignore, start: u64, rel: [u8], leaf: u64, kind: EntryKind, mut best: u64, mut state: bool,
+    mut anc_buf: std.bytes.Bytes,
+) {
+    let head: u64 = start
+    while head > 0u64 {
+        let i: u64 = head - 1u64
+        head = ig.prev_rule[i]
+        eval_rule(ig, i, ig.meta[i], rel, leaf, kind, mut best, mut state, mut anc_buf)
+    }
+}
+
+/// Evaluates rule `idx` against split raw byte slices `(parent_rel, name)` under `flavor`,
+/// materializing `scratch.buf` only when a multi-segment rule actually needs `"$parent_rel/$name"`.
+@overflow(wrap)
+priv fn eval_rule_entry_in(
+    flavor: std.path.PathFlavor,
+    ig: Ignore, idx: u64, m: RuleMeta, git_floor: u64,
+    parent_rel: [u8], name: [u8], kind: EntryKind,
+    mut best: u64, mut state: bool, mut scratch: EntryScratch,
+) {
+    if m.score <= best { return }
+    if (m.score & SCORE_SEQ_MASK) <= git_floor && (m.flags & FLAG_IS_GIT_TIER) != 0u8 { return }
+    if (m.flags & FLAG_DIR_ONLY) != 0u8 && !(kind is EntryKind.Dir) { return }
+    let mk: u8 = m.match_kind
+    let is_anc: bool = (m.flags & FLAG_IS_ANCESTOR) != 0u8
+    let eff_anc: bool = (m.flags & FLAG_EFF_ANCHORED) != 0u8
+    let leaf: u64 = if parent_rel.len == 0u64 { 0u64 } else { parent_rel.len + 1u64 }
+    if mk <= MK_LEAF_GLOB {
+        if is_anc {
+            if eff_anc || !match_leaf_rule(ig, idx, m, name, 0u64, name.len) { return }
+        } else {
+            if !match_leaf_rule(ig, idx, m, name, 0u64, name.len) { return }
+            let sub: u64 = if (m.flags & FLAG_EMPTY_BASE) != 0u8 { 0u64 } else { base_sub_parent_in(flavor, ig.bases[m.base].view_of(), parent_rel, ig.case_mode) }
+            if sub == NO_SUB || (eff_anc && leaf != sub) { return }
+        }
+        best = m.score
+        state = (m.flags & FLAG_NEGATED) == 0u8
+        return
+    }
+    if parent_rel.len == 0u64 {
+        eval_rule_in(flavor, ig, idx, m, name, 0u64, kind, mut best, mut state, mut scratch.anc_buf)
+        return
+    }
+    if is_anc {
+        let base: [u8] = ig.bases[m.base].view_of()
+        if (m.flags & FLAG_HAS_FIRST_HINT) != 0u8 && (base.len == 0u64 || !byte_eq(base[0u64], m.hint, ig.case_mode)) { return }
+    } else {
+        let sub: u64 = if (m.flags & FLAG_EMPTY_BASE) != 0u8 { 0u64 } else { base_sub_parent_in(flavor, ig.bases[m.base].view_of(), parent_rel, ig.case_mode) }
+        if sub == NO_SUB { return }
+        if (m.flags & FLAG_HAS_FIRST_HINT) != 0u8 {
+            let fb: u8 = if sub < parent_rel.len { parent_rel[sub] } else if name.len > 0u64 { name[0u64] } else { return }
+            if !byte_eq(fb, m.hint, ig.case_mode) { return }
+        }
+        if mk == MK_PATH_PREFIX {
+            let plen: u64 = m.p_len.to_u64()
+            if (sub + plen == parent_rel.len || (sub + plen < parent_rel.len && std.path.is_sep_in(flavor, parent_rel[sub + plen])))
+                && path_bytes_eq_in(flavor, ig.rules[idx].pattern, 0u64, parent_rel, sub, plen, ig.case_mode)
+            {
+                best = m.score; state = (m.flags & FLAG_NEGATED) == 0u8
+            }
+            return
+        }
+        if mk == MK_PATH_CONTAINS {
+            if sub < parent_rel.len && has_seg_seq_in(flavor, parent_rel, sub, parent_rel.len, ig.rules[idx].pattern, m.p_off.to_u64(), m.p_len.to_u64(), m.hint, ig.case_mode) {
+                best = m.score; state = (m.flags & FLAG_NEGATED) == 0u8
+            }
+            return
+        }
+        if mk == MK_PATH_LIT {
+            let plen: u64 = m.p_len.to_u64()
+            if sub < parent_rel.len {
+                let pr_len: u64 = parent_rel.len - sub
+                let pat: str = ig.rules[idx].pattern
+                if plen == pr_len + 1u64 + name.len && pat.byte(pr_len) == '/'
+                    && path_bytes_eq_in(flavor, pat, 0u64, parent_rel, sub, pr_len, ig.case_mode)
+                    && path_bytes_eq_in(flavor, pat, pr_len + 1u64, name, 0u64, name.len, ig.case_mode)
+                {
+                    best = m.score; state = (m.flags & FLAG_NEGATED) == 0u8
+                }
+            }
+            return
+        }
+    }
+    if !scratch.ready {
+        fill_joined_rel_in(flavor, mut scratch.buf, parent_rel, name)
+        scratch.ready = true
+    }
+    eval_rule_in(flavor, ig, idx, m, scratch.buf.view_of(), leaf, kind, mut best, mut state, mut scratch.anc_buf)
+}
+
+@overflow(wrap)
+priv fn Ignore.scan_chain_entry_in(
+    ig: Ignore, flavor: std.path.PathFlavor, start: u64, git_floor: u64,
+    parent_rel: [u8], name: [u8], kind: EntryKind,
+    mut best: u64, mut state: bool, mut scratch: EntryScratch,
+) {
+    let head: u64 = start
+    while head > 0u64 {
+        let i: u64 = head - 1u64
+        head = ig.prev_rule[i]
+        eval_rule_entry_in(flavor, ig, i, ig.meta[i], git_floor, parent_rel, name, kind, mut best, mut state, mut scratch)
+    }
+}
+/// Looks up UTF-8 rule key `key` in a bucket map, cleanly missing on non-UTF-8 slices (since
+/// ignore rule keys are always valid UTF-8).
+@inline
+priv fn lookup_bucket_bytes(m: std.Map<str, u64>, key: [u8], case_mode: CaseMode) -> Option<u64> {
+    if case_mode is CaseMode.Insensitive {
+        let has_upper: bool = for i: u64 in 0u64..key.len {
+            let b: u8 = key[i]
+            if b >= 'A' && b <= 'Z' { break true }
+        } else { false }
+        if !has_upper { return m.lookup_bytes(key) }
+        if key.len <= 32u64 {
+            let tmp: [u8; 32] = [0u8; 32]
+            for i: u64 in 0u64..key.len { tmp[i] = std.text.ascii_lower(key[i]) }
+            return m.lookup_bytes(tmp[0u64..key.len])
+        }
+        if key.len <= 256u64 {
+            let tmp: [u8; 256] = [0u8; 256]
+            for i: u64 in 0u64..key.len { tmp[i] = std.text.ascii_lower(key[i]) }
+            return m.lookup_bytes(tmp[0u64..key.len])
+        }
+        let low: std.bytes.Bytes = std.bytes.Bytes.with_capacity(key.len)
+        lower_ascii_into(mut low, key)
+        return m.lookup_bytes(low.view_of())
+    }
+    m.lookup_bytes(key)
+}
+
+/// The ignore stack's explicit verdict for raw byte path `rel`: `Some(true)` when ignored,
+/// `Some(false)` when re-included by a `!` rule, or `None` when no rule matched. A folded stack
+/// (`--ignore-file-case-insensitive`) folds literal bytes inside the matchers; `rel` itself is
+/// never rewritten, so callers' path bytes keep their exact case.
+pub fn Ignore.verdict_bytes(ig: Ignore, rel: [u8], kind: EntryKind) -> Option<bool> {
+    verdict_bytes_plain(ig, rel, kind)
+}
+
+@derive(Copy)
+priv struct ScanQuery {
+    priv flavor: std.path.PathFlavor, priv git_floor: u64, priv nlo: u64, priv nhi: u64, priv plen: u64,
+    priv kind: EntryKind, priv is_entry: bool, priv is_dir: bool, priv has_parent: bool, priv fb: u8, priv lb: u8, priv pf: u8,
+}
+
+@overflow(wrap)
+priv fn byte_mask32(buf: [u8], lo: u64, hi: u64) -> u32 {
+    let m: u32 = 0u32
+    for k in lo..hi { m |= 1u32 << (buf[k] & 31u8).to_u32() }
+    m
+}
+
+@overflow(wrap)
+priv fn eval_gen_idx(ig: Ignore, meta_v: [RuleMeta], q: ScanQuery, i: u64, nbuf: [u8], pbuf: [u8], mut best: u64, mut state: bool, mut scratch: EntryScratch) {
+    let m: RuleMeta = meta_v[i]
+    if m.score <= best || ((m.flags & FLAG_DIR_ONLY) != 0u8 && !q.is_dir) { return }
+    if q.git_floor > 0u64 && (m.score & SCORE_SEQ_MASK) <= q.git_floor && (m.flags & FLAG_IS_GIT_TIER) != 0u8 { return }
+    if m.match_kind == MK_LEAF_AFFIX && (q.nhi - q.nlo < m.p_len.to_u64() + m.s_len.to_u64() || q.lb != (m.key_off & 0xffu16).to_u8()) { return }
+    if q.is_entry { eval_rule_entry_in(q.flavor, ig, i, m, q.git_floor, pbuf, nbuf, q.kind, mut best, mut state, mut scratch) }
+    else { eval_rule_in(q.flavor, ig, i, m, nbuf, q.nlo, q.kind, mut best, mut state, mut scratch.anc_buf) }
+}
+
+@overflow(wrap)
+priv fn scan_hints(ig: Ignore, meta_v: [RuleMeta], q: ScanQuery, b: HintBucket, needle: u8, nbuf: [u8], pbuf: [u8], mut best: u64, mut state: bool, mut scratch: EntryScratch) {
+    let hv: [u8] = b.hints.view_of(); let iv: [u32] = b.idxs.view_of(); let n: u64 = hv.len; let k: u64 = 0u64
+    let vn: simd<u8, 16> = std.simd.u8x16.splat(needle)
+    while k + 16u64 <= n {
+        let mm: u32 = (std.simd.u8x16.load(hv, k) == vn).bitmask()
+        while mm != 0u32 { eval_gen_idx(ig, meta_v, q, iv[k + mm.trailing_zeros().to_u64()].to_u64(), nbuf, pbuf, mut best, mut state, mut scratch); mm &= mm - 1u32 }
+        k += 16u64
+    }
+    while k < n { if hv[k] == needle { eval_gen_idx(ig, meta_v, q, iv[k].to_u64(), nbuf, pbuf, mut best, mut state, mut scratch) }; k += 1u64 }
+}
+
+@overflow(wrap)
+priv fn scan_masks(ig: Ignore, meta_v: [RuleMeta], q: ScanQuery, b: MaskBucket, have: u32, nbuf: [u8], pbuf: [u8], mut best: u64, mut state: bool, mut scratch: EntryScratch) {
+    let mv: [u32] = b.masks.view_of(); let iv: [u32] = b.idxs.view_of(); let n: u64 = mv.len; let k: u64 = 0u64
+    let vh: simd<u32, 4> = std.simd.u32x4.splat(have)
+    while k + 4u64 <= n {
+        let vm: simd<u32, 4> = std.simd.u32x4.load_slice(mv, k)
+        let mm: u32 = ((vh & vm) == vm).bitmask()
+        while mm != 0u32 { eval_gen_idx(ig, meta_v, q, iv[k + mm.trailing_zeros().to_u64()].to_u64(), nbuf, pbuf, mut best, mut state, mut scratch); mm &= mm - 1u32 }
+        k += 4u64
+    }
+    while k < n { if (have & mv[k]) == mv[k] { eval_gen_idx(ig, meta_v, q, iv[k].to_u64(), nbuf, pbuf, mut best, mut state, mut scratch) }; k += 1u64 }
+}
+
+/// Evaluates partitioned `ig.general` buckets with SIMD hint-byte and 32-bit mask scans.
+/// Every rule has a distinct 1-based sequence in `score`, so taking max `score` is order-invariant.
+@overflow(wrap)
+priv fn scan_general(ig: Ignore, q: ScanQuery, nbuf: [u8], pbuf: [u8], mut best: u64, mut state: bool, mut scratch: EntryScratch) {
+    let meta_v: [RuleMeta] = ig.meta.view_of()
+    let rv: [u32] = ig.gen_rest.view_of(); let g: u64 = rv.len
+    while g > 0u64 {
+        g -= 1u64
+        let i: u64 = rv[g].to_u64(); let m: RuleMeta = meta_v[i]
+        if q.has_parent && (m.flags & (FLAG_HAS_FIRST_HINT | FLAG_EMPTY_BASE)) == (FLAG_HAS_FIRST_HINT | FLAG_EMPTY_BASE) && (if q.plen > 0u64 { q.pf } else { q.fb }) != m.hint { continue }
+        eval_gen_idx(ig, meta_v, q, i, nbuf, pbuf, mut best, mut state, mut scratch)
+    }
+    if ig.gen_pf.idxs.len() > 0u64 || ig.gen_pc.idxs.len() > 0u64 {
+        if q.has_parent {
+            if q.plen > 0u64 {
+                if ig.gen_pf.idxs.len() > 0u64 { scan_hints(ig, meta_v, q, ig.gen_pf, q.pf, nbuf, pbuf, mut best, mut state, mut scratch) }
+                if ig.gen_pc.idxs.len() > 0u64 { scan_masks(ig, meta_v, q, ig.gen_pc, byte_mask32(pbuf, 0u64, q.plen), nbuf, pbuf, mut best, mut state, mut scratch) }
+            }
+        } else if !(q.flavor is .Posix) || (!q.is_entry && q.nlo == 1u64) || (q.is_entry && has_byte_range(nbuf, q.nlo, q.nhi, 47u8)) {
+            for r in ig.gen_pf.idxs { eval_gen_idx(ig, meta_v, q, r.to_u64(), nbuf, pbuf, mut best, mut state, mut scratch) }
+            for r in ig.gen_pc.idxs { eval_gen_idx(ig, meta_v, q, r.to_u64(), nbuf, pbuf, mut best, mut state, mut scratch) }
+        }
+    }
+    if q.nhi > q.nlo {
+        if ig.gen_nc.idxs.len() > 0u64 { scan_masks(ig, meta_v, q, ig.gen_nc, byte_mask32(nbuf, q.nlo, q.nhi), nbuf, pbuf, mut best, mut state, mut scratch) }
+        if ig.gen_lb.idxs.len() > 0u64 { scan_hints(ig, meta_v, q, ig.gen_lb, q.lb, nbuf, pbuf, mut best, mut state, mut scratch) }
+        if ig.gen_fb.idxs.len() > 0u64 { scan_hints(ig, meta_v, q, ig.gen_fb, q.fb, nbuf, pbuf, mut best, mut state, mut scratch) }
+    }
+}
+
+/// `Ignore.verdict_bytes` over raw byte path `rel`.
+@overflow(wrap)
+priv fn verdict_bytes_plain(ig: Ignore, rel: [u8], kind: EntryKind) -> Option<bool> {
+    if !ig.has_any_rules() { return .None }
+    let best: u64 = 0u64
+    let state: bool = false
+    let n: u64 = rel.len
+    let leaf: u64 = n
+    let dot: u64 = n
+    while leaf > 0u64 {
+        let b: u8 = rel[leaf - 1u64]
+        if b == 47u8 { break }
+        if b == 46u8 && dot == n { dot = leaf - 1u64 }
+        leaf = leaf - 1u64
+    }
+    let is_dir: bool = kind is EntryKind.Dir
+    let fold: bool = ig.case_mode is CaseMode.Insensitive
+    let llen: u64 = n - leaf
+    let fb: u8 = if llen > 0u64 { let b: u8 = rel[leaf]; if fold { std.text.ascii_lower(b) } else { b } } else { 0u8 }
+    let lb: u8 = if llen > 0u64 { let b: u8 = rel[n - 1u64]; if fold { std.text.ascii_lower(b) } else { b } } else { 0u8 }
+    let sc: EntryScratch = EntryScratch.new()
+    if (is_dir || ig.exact_files > 0u64) && ig.exact_b0 != 0u64 && llen > 0u64 {
+        let (b0, b1) = bloom_bits_pair(fb, lb, llen)
+        if (ig.exact_b0 & b0) != 0u64 && (ig.exact_b1 & b1) != 0u64 {
+            if lookup_bucket_bytes(ig.exact, rel[leaf..n], ig.case_mode) is .Some(head) {
+                ig.scan_chain(head, rel, leaf, kind, mut best, mut state, mut sc.anc_buf)
+            }
+        }
+    }
+    if best < ig.max_ext_score && (is_dir || ig.ext_files > 0u64) && dot + 1u64 < n {
+        let elo: u64 = dot + 1u64; let eb: u8 = rel[elo]
+        let ef: u8 = if fold { std.text.ascii_lower(eb) } else { eb }
+        let (b0, b1) = bloom_bits_pair(ef, lb, n - elo)
+        if (ig.ext_b0 & b0) != 0u64 && (ig.ext_b1 & b1) != 0u64 {
+            if lookup_bucket_bytes(ig.ext, rel[elo..n], ig.case_mode) is .Some(head) {
+                ig.scan_chain(head, rel, leaf, kind, mut best, mut state, mut sc.anc_buf)
+            }
+        }
+    }
+    if best < ig.max_gen_score && (is_dir || ig.general_files > 0u64) {
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let plen: u64 = if leaf > 0u64 { leaf - 1u64 } else { 0u64 }
+        let pf: u8 = if plen > 0u64 { let b: u8 = rel[0u64]; if fold { std.text.ascii_lower(b) } else { b } } else { 0u8 }
+        let q: ScanQuery = ScanQuery { flavor, git_floor: ig.git_floor, nlo: leaf, nhi: n, plen, kind, is_entry: false, is_dir, has_parent: (flavor is .Posix) && leaf != 1u64, fb, lb, pf }
+        scan_general(ig, q, rel, rel, mut best, mut state, mut sc)
+    }
+    if ig.raw_rules.len() > 0u64 { eval_raw_rules_full(ig, rel, leaf, kind, mut best, mut state, mut sc.anc_buf) }
+    if best > 0u64 { Option.Some(state) } else { Option.None }
+}
+
+/// The ignore stack's explicit verdict for UTF-8 `rel`: `Some(true)` when ignored, `Some(false)`
+/// when re-included by a `!` rule, or `None` when no rule matched.
+pub fn Ignore.verdict(ig: Ignore, rel: str, kind: EntryKind) -> Option<bool> {
+    ig.verdict_bytes(rel, kind)
+}
+
+/// Zero-alloc ranked verdict over split raw byte slices `(parent_rel, name)`, returning
+/// `Some((tier_rank, ignored))` so callers composing a shared root `Ignore` with a nested
+/// directory `Ignore` resolve cross-tier precedence without copying rules. When `skip_git`
+/// is true, `Tier.Exclude` and `Tier.Gitignore` rules are masked via `git_floor = u64.MAX`.
+priv fn ignore_verdict_ranked_entry_in(
+    flavor: std.path.PathFlavor,
+    ig: Ignore, parent_rel: [u8], name: [u8], kind: EntryKind, skip_git: bool, mut scratch: EntryScratch,
+) -> Option<(u8, bool)> {
+    ignore_verdict_ranked_entry_plain(flavor, ig, parent_rel, name, kind, skip_git, mut scratch)
+}
+
+/// The ranked verdict body: matchers fold case themselves, so `parent_rel`/`name` are never
+/// rewritten and `scratch` only ever holds the caller's exact-case joined path.
+@overflow(wrap)
+priv fn ignore_verdict_ranked_entry_plain(
+    flavor: std.path.PathFlavor,
+    ig: Ignore, parent_rel: [u8], name: [u8], kind: EntryKind, skip_git: bool, mut scratch: EntryScratch,
+) -> Option<(u8, bool)> {
+    if !ig.has_any_rules() { return .None }
+    let git_floor: u64 = if skip_git { std.u64.MAX } else { ig.git_floor }
+    let best: u64 = 0u64
+    let state: bool = false
+    let is_dir: bool = kind is EntryKind.Dir
+    let fold: bool = ig.case_mode is CaseMode.Insensitive
+    let nlen: u64 = name.len
+    let fb: u8 = if nlen > 0u64 { let b: u8 = name[0u64]; if fold { std.text.ascii_lower(b) } else { b } } else { 0u8 }
+    let lb: u8 = if nlen > 0u64 { let b: u8 = name[nlen - 1u64]; if fold { std.text.ascii_lower(b) } else { b } } else { 0u8 }
+    if (is_dir || ig.exact_files > 0u64) && ig.exact_b0 != 0u64 && nlen > 0u64 {
+        let (b0, b1) = bloom_bits_pair(fb, lb, nlen)
+        if (ig.exact_b0 & b0) != 0u64 && (ig.exact_b1 & b1) != 0u64 {
+            if lookup_bucket_bytes(ig.exact, name, ig.case_mode) is .Some(head) {
+                ig.scan_chain_entry_in(flavor, head, git_floor, parent_rel, name, kind, mut best, mut state, mut scratch)
+            }
+        }
+    }
+    if best < ig.max_ext_score && (is_dir || ig.ext_files > 0u64) && nlen > 1u64 {
+        let dot: u64 = nlen
+        while dot > 0u64 {
+            dot = dot - 1u64
+            if name[dot] == 46u8 {
+                let elo: u64 = dot + 1u64
+                if elo < nlen {
+                    let eb: u8 = name[elo]; let ef: u8 = if fold { std.text.ascii_lower(eb) } else { eb }
+                    let (b0, b1) = bloom_bits_pair(ef, lb, nlen - elo)
+                    if (ig.ext_b0 & b0) != 0u64 && (ig.ext_b1 & b1) != 0u64 {
+                        if lookup_bucket_bytes(ig.ext, name[elo..nlen], ig.case_mode) is .Some(head) {
+                            ig.scan_chain_entry_in(flavor, head, git_floor, parent_rel, name, kind, mut best, mut state, mut scratch)
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    if best < ig.max_gen_score && (is_dir || ig.general_files > 0u64) {
+        let has_parent: bool = parent_rel.len > 0u64
+        let pf: u8 = if has_parent { let b: u8 = parent_rel[0u64]; if fold { std.text.ascii_lower(b) } else { b } } else { 0u8 }
+        let q: ScanQuery = ScanQuery { flavor, git_floor, nlo: 0u64, nhi: nlen, plen: parent_rel.len, kind, is_entry: true, is_dir, has_parent, fb, lb, pf }
+        scan_general(ig, q, name, parent_rel, mut best, mut state, mut scratch)
+    }
+    if ig.raw_rules.len() > 0u64 { eval_raw_rules_entry_in(flavor, ig, git_floor, parent_rel, name, kind, mut best, mut state, mut scratch) }
+    if best > 0u64 { Option.Some { value: ((best >> 56u64).to_u8(), state) } } else { Option.None }
+}
+
+@inline
+priv fn ignore_verdict_ranked_entry(
+    ig: Ignore, parent_rel: [u8], name: [u8], kind: EntryKind, skip_git: bool, mut scratch: EntryScratch,
+) -> Option<(u8, bool)> {
+    ignore_verdict_ranked_entry_in(std.path.host_flavor(), ig, parent_rel, name, kind, skip_git, mut scratch)
+}
+
+/// Zero-alloc variant of `Ignore.verdict_bytes` under explicit `flavor`.
+@inline
+priv fn ignore_verdict_entry_in(
+    flavor: std.path.PathFlavor,
+    ig: Ignore, parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> Option<bool> {
+    match ignore_verdict_ranked_entry_in(flavor, ig, parent_rel, name, kind, false, mut scratch) {
+        .Some(value) => Option.Some(value.1),
+        .None => Option.None,
+    }
+}
+
+/// Zero-alloc variant of `Ignore.verdict_bytes` for `Walk.next` and `RawWalk.next`.
+@inline
+priv fn ignore_verdict_entry(
+    ig: Ignore, parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> Option<bool> {
+    ignore_verdict_entry_in(std.path.host_flavor(), ig, parent_rel, name, kind, mut scratch)
+}
+/// Whether raw byte path `rel` is ignored: every applicable rule is tried by precedence tier,
+/// and the last match in the highest matching tier decides (a `!` rule re-includes).
+pub fn Ignore.ignored_bytes(ig: Ignore, rel: [u8], kind: EntryKind) -> bool {
+    match ig.verdict_bytes(rel, kind) {
+        .Some(value) => value,
+        .None => false,
+    }
+}
+
+/// Whether `rel` is ignored: every applicable rule is tried by precedence tier, and the last
+/// match in the highest matching tier decides (a `!` rule re-includes).
+pub fn Ignore.ignored(ig: Ignore, rel: str, kind: EntryKind) -> bool {
+    ig.ignored_bytes(rel, kind)
+}

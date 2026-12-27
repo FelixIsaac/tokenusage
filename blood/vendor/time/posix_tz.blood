@@ -1,0 +1,593 @@
+/// POSIX TZ string footer parser and evaluator (RFC 8536 §3.3.1 / IEEE Std 1003.1).
+namespace time
+
+/// Exact length of one proleptic Gregorian 400-year cycle (`146_097 * 86_400` seconds).
+/// Because `146_097 = 20_871 * 7`, leap years, dates, and weekdays repeat identically.
+priv const GREGORIAN_CYCLE_SECS: i64 = 12_622_780_800
+
+/// Default local transition time when `/time` is omitted (`02:00:00`).
+priv const DEFAULT_RULE_TIME_SECS: i64 = 7_200
+
+priv struct PosixTz {
+    priv raw: str
+    priv std_info: ZoneInfo
+    priv dst: Option<PosixDst>
+}
+
+priv struct PosixDst {
+    priv info: ZoneInfo
+    priv start: PosixRule
+    priv end: PosixRule
+}
+
+@derive(Copy)
+priv struct PosixRule {
+    priv date: RuleDate
+    priv time_secs: i64
+}
+
+@derive(Copy)
+priv enum RuleDate {
+    Julian1(u16)
+    Julian0(u16)
+    MonthWeekDay {
+        month: u8
+        week: u8
+        weekday: u8
+    }
+}
+
+@derive(Copy)
+priv struct PosixInterval {
+    priv start_inf: bool
+    priv start: i64
+    priv end_inf: bool
+    priv end: i64
+    priv is_dst: bool
+}
+
+@derive(Copy)
+priv struct PosixCursor {
+    priv bytes: [u8]
+    priv pos: u64
+    priv base_off: u64
+}
+
+priv fn PosixCursor.at(c: PosixCursor) -> u64 {
+    c.base_off + c.pos
+}
+
+priv fn PosixCursor.eof(c: PosixCursor) -> bool {
+    c.pos >= c.bytes.len()
+}
+
+priv fn PosixCursor.peek(c: PosixCursor) -> Option<u8> {
+    if c.pos < c.bytes.len() { .Some(c.bytes[c.pos]) } else { .None }
+}
+
+priv fn parse_posix_tz(bytes: [u8], base_off: u64) -> PosixTz fails { TzError } {
+    let raw: str = try {
+        std.bytes.to_str(bytes)?
+    } catch {
+        std.Malformed { .. } => fail TzError { kind: .InvalidFooter, offset: base_off },
+    }
+    let c = PosixCursor { bytes, pos: 0u64, base_off }
+    let std_abbrev: str = parse_designation(mut c)?
+    let std_off: i32 = parse_tz_offset(mut c)?
+    let std_info = ZoneInfo { offset_secs: std_off, is_dst: false, abbrev: std_abbrev }
+
+    if c.eof() {
+        return PosixTz { raw, std_info, dst: .None }
+    }
+
+    let dst_abbrev: str = parse_designation(mut c)?
+    let dst_off: i32 = if c.peek() is .Some(b) {
+        if b == ',' {
+            std_off + 3600i32
+        } else {
+            parse_tz_offset(mut c)?
+        }
+    } else {
+        fail TzError { kind: .InvalidFooter, offset: c.at() }
+    }
+
+    expect_byte(mut c, ',')?
+    let start: PosixRule = parse_rule(mut c)?
+    expect_byte(mut c, ',')?
+    let end: PosixRule = parse_rule(mut c)?
+    if !c.eof() {
+        fail TzError { kind: .InvalidFooter, offset: c.at() }
+    }
+
+    let dst_info = ZoneInfo { offset_secs: dst_off, is_dst: true, abbrev: dst_abbrev }
+    PosixTz { raw, std_info, dst: .Some(PosixDst { info: dst_info, start, end }) }
+}
+
+priv fn is_quoted_desig_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '+' || b == '-'
+}
+
+priv fn expect_byte(mut c: PosixCursor, expected: u8) fails { TzError } {
+    if c.peek() is .Some(b) {
+        if b == expected {
+            c.pos += 1u64
+            return
+        }
+    }
+    fail TzError { kind: .InvalidFooter, offset: c.at() }
+}
+
+priv fn parse_designation(mut c: PosixCursor) -> str fails { TzError } {
+    let .Some(first) = c.peek() else {
+        fail TzError { kind: .InvalidFooter, offset: c.at() }
+    }
+    if first == '<' {
+        c.pos += 1u64
+        let start: u64 = c.pos
+        while c.pos < c.bytes.len() && is_quoted_desig_char(c.bytes[c.pos]) {
+            c.pos += 1u64
+        }
+        let end: u64 = c.pos
+        if end - start < 3u64 {
+            fail TzError { kind: .InvalidFooter, offset: c.base_off + start }
+        }
+        expect_byte(mut c, '>')?
+        return try {
+            std.bytes.to_str(c.bytes[start..end])?
+        } catch {
+            std.Malformed { .. } => fail TzError { kind: .InvalidFooter, offset: c.base_off + start },
+        }
+    }
+    let start: u64 = c.pos
+    while c.pos < c.bytes.len() && std.text.is_ascii_alpha(c.bytes[c.pos]) {
+        c.pos += 1u64
+    }
+    let end: u64 = c.pos
+    if end - start < 3u64 {
+        fail TzError { kind: .InvalidFooter, offset: c.base_off + start }
+    }
+    try {
+        std.bytes.to_str(c.bytes[start..end])?
+    } catch {
+        std.Malformed { .. } => fail TzError { kind: .InvalidFooter, offset: c.base_off + start },
+    }
+}
+
+priv fn parse_uint(mut c: PosixCursor, min_digits: u64, max_digits: u64) -> u64 fails { TzError } {
+    let start: u64 = c.pos
+    let val: u64 = 0u64
+    while c.pos < c.bytes.len() && std.text.is_ascii_digit(c.bytes[c.pos]) {
+        if c.pos - start >= max_digits {
+            fail TzError { kind: .InvalidFooter, offset: c.at() }
+        }
+        val = val * 10u64 + (c.bytes[c.pos] - '0').to_u64()
+        c.pos += 1u64
+    }
+    if c.pos - start < min_digits {
+        fail TzError { kind: .InvalidFooter, offset: c.base_off + start }
+    }
+    val
+}
+
+priv fn parse_hms(mut c: PosixCursor, max_hour_digits: u64, max_hour: u64) -> u64 fails { TzError } {
+    let h_at: u64 = c.at()
+    let hh: u64 = parse_uint(mut c, 1u64, max_hour_digits)?
+    if hh > max_hour {
+        fail TzError { kind: .InvalidFooter, offset: h_at }
+    }
+    let mm: u64 = 0u64
+    let ss: u64 = 0u64
+    if c.peek() is .Some(b1) {
+        if b1 == ':' {
+            c.pos += 1u64
+            let m_at: u64 = c.at()
+            mm = parse_uint(mut c, 2u64, 2u64)?
+            if mm > 59u64 {
+                fail TzError { kind: .InvalidFooter, offset: m_at }
+            }
+            if c.peek() is .Some(b2) {
+                if b2 == ':' {
+                    c.pos += 1u64
+                    let s_at: u64 = c.at()
+                    ss = parse_uint(mut c, 2u64, 2u64)?
+                    if ss > 59u64 {
+                        fail TzError { kind: .InvalidFooter, offset: s_at }
+                    }
+                }
+            }
+        }
+    }
+    hh * 3600u64 + mm * 60u64 + ss
+}
+
+/// Parses a POSIX TZ offset (`[+|-]hh[:mm[:ss]]`) with POSIX sign inversion: positive / unsigned
+/// values lie west of UTC (negative returned `utoff`).
+priv fn parse_tz_offset(mut c: PosixCursor) -> i32 fails { TzError } {
+    let west: bool = true
+    if c.peek() is .Some(b) {
+        if b == '+' {
+            c.pos += 1u64
+        } else if b == '-' {
+            west = false
+            c.pos += 1u64
+        }
+    }
+    let mag: i32 = parse_hms(mut c, 2u64, 24u64)?.to_i32()
+    if west { -mag } else { mag }
+}
+
+priv fn parse_rule(mut c: PosixCursor) -> PosixRule fails { TzError } {
+    let .Some(b) = c.peek() else {
+        fail TzError { kind: .InvalidFooter, offset: c.at() }
+    }
+    let date: RuleDate = if b == 'J' {
+        c.pos += 1u64
+        let at: u64 = c.at()
+        let n: u64 = parse_uint(mut c, 1u64, 3u64)?
+        if n < 1u64 || n > 365u64 {
+            fail TzError { kind: .InvalidFooter, offset: at }
+        }
+        .Julian1(n.to_u16())
+    } else if b == 'M' {
+        c.pos += 1u64
+        let m_at: u64 = c.at()
+        let month: u64 = parse_uint(mut c, 1u64, 2u64)?
+        if month < 1u64 || month > 12u64 {
+            fail TzError { kind: .InvalidFooter, offset: m_at }
+        }
+        expect_byte(mut c, '.')?
+        let w_at: u64 = c.at()
+        let week: u64 = parse_uint(mut c, 1u64, 1u64)?
+        if week < 1u64 || week > 5u64 {
+            fail TzError { kind: .InvalidFooter, offset: w_at }
+        }
+        expect_byte(mut c, '.')?
+        let d_at: u64 = c.at()
+        let weekday: u64 = parse_uint(mut c, 1u64, 1u64)?
+        if weekday > 6u64 {
+            fail TzError { kind: .InvalidFooter, offset: d_at }
+        }
+        .MonthWeekDay { month: month.to_u8(), week: week.to_u8(), weekday: weekday.to_u8() }
+    } else {
+        let at: u64 = c.at()
+        let n: u64 = parse_uint(mut c, 1u64, 3u64)?
+        if n > 365u64 {
+            fail TzError { kind: .InvalidFooter, offset: at }
+        }
+        .Julian0(n.to_u16())
+    }
+
+    let time_secs: i64 = DEFAULT_RULE_TIME_SECS
+    if c.peek() is .Some(sep) {
+        if sep == '/' {
+            c.pos += 1u64
+            // RFC 8536 / RFC 9636 restrict signed `-167..=167` transition hours to v3+, but
+            // real-world v2 files (such as Ubuntu tzdata 2025b-2026b `Africa/Casablanca` and
+            // `Africa/El_Aaiun`) emit `0/0,J365/25`. Accept them in v2+ to match glibc, Go, and
+            // Python `zoneinfo`.
+            let neg = false
+            if c.peek() is .Some(sb) {
+                if sb == '+' {
+                    c.pos += 1
+                } else if sb == '-' {
+                    neg = true
+                    c.pos += 1
+                }
+            }
+            let mag = parse_hms(mut c, 3, 167)?.to_i64()
+            time_secs = if neg { -mag } else { mag }
+        }
+    }
+    PosixRule { date, time_secs }
+}
+
+priv fn posix_max_abs_offset(f: PosixTz) -> i64 {
+    let m: i64 = abs_i32_to_i64(f.std_info.offset_secs)
+    if f.dst is .Some(d) {
+        let dm: i64 = abs_i32_to_i64(d.info.offset_secs)
+        if dm > m {
+            return dm
+        }
+    }
+    m
+}
+
+priv fn posix_dst_info(f: PosixTz) -> ZoneInfo {
+    match f.dst {
+        .Some(d) => d.info.clone(),
+        .None => f.std_info.clone(),
+    }
+}
+
+priv fn weekday_sun0(w: std.time.Weekday) -> i64 {
+    match w {
+        .Sun => 0,
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+    }
+}
+
+/// Day number from `1970-01-01` for `date` in `year`.
+priv fn rule_day(year: i32, date: RuleDate) -> i64 {
+    match date {
+        .Julian1(n) => {
+            let jan1: i64 = std.time.days_from_civil(std.time.Date {
+                year,
+                month: std.time.Month(1u8),
+                day: std.time.Day(1u8),
+            })
+            let leap_adj: i64 = if n > 59u16 && std.time.is_leap(year) { 1i64 } else { 0i64 }
+            jan1 + (n.to_i64() - 1i64) + leap_adj
+        }
+        .Julian0(n) => {
+            let jan1: i64 = std.time.days_from_civil(std.time.Date {
+                year,
+                month: std.time.Month(1u8),
+                day: std.time.Day(1u8),
+            })
+            jan1 + n.to_i64()
+        }
+        .MonthWeekDay { month, week, weekday } => {
+            let first = std.time.Date {
+                year,
+                month: std.time.Month(month),
+                day: std.time.Day(1u8),
+            }
+            let first_day: i64 = std.time.days_from_civil(first)
+            let first_wd: i64 = weekday_sun0(std.time.weekday(first))
+            let delta: i64 = (weekday.to_i64() - first_wd + 7i64) % 7i64
+            let dom: i64 = 1i64 + delta + (week.to_i64() - 1i64) * 7i64
+            let dim: i64 = std.time.days_in_month(year, std.time.Month(month)).to_i64()
+            let clamped: i64 = if dom > dim { dom - 7i64 } else { dom }
+            first_day + (clamped - 1i64)
+        }
+    }
+}
+
+priv fn rule_utc_secs(year: i32, rule: PosixRule, active_offset_secs: i32) -> i64 {
+    rule_day(year, rule.date) * SECS_PER_DAY + rule.time_secs - active_offset_secs.to_i64()
+}
+
+@derive(Copy)
+priv struct PosixEvent {
+    priv t: i64
+    priv into_dst: bool
+}
+
+/// Inserts `(t, into_dst)` sorted by strictly increasing `t`. On an exact-instant tie,
+/// `into_dst = true` (DST start) takes precedence so consecutive annual DST intervals stay active.
+priv fn insert_event(mut evs: [PosixEvent; 12], mut len: u64, t: i64, into_dst: bool) {
+    let i: u64 = 0u64
+    while i < len {
+        if evs[i].t == t {
+            if into_dst {
+                evs[i] = PosixEvent { t, into_dst: true }
+            }
+            return
+        }
+        if evs[i].t > t {
+            break
+        }
+        i += 1u64
+    }
+    assert len < 12u64
+    let j: u64 = len
+    while j > i {
+        evs[j] = evs[j - 1u64]
+        j -= 1u64
+    }
+    evs[i] = PosixEvent { t, into_dst }
+    len += 1u64
+}
+
+/// Collects the chronological, deduplicated transition events of `d` across `y_start..=y_end`.
+///
+/// Both [[posix_offset_at]] and [[posix_intervals_near]] read from this single model so rules
+/// whose `start` and `end` swap order across adjacent years (such as `M3.1.0,M3.1.1` or
+/// `M2.5.1,M2.4.3`) never flip spuriously at Jan 1 00:00Z or disagree between queries.
+/// Resolves a same-year `start == end` tie (such as `M3.4.0/2,M3.5.0/3` in a 4-Sunday March) by
+/// looking backward across the 400-year Gregorian cycle for the nearest year with `s_k != e_k`.
+/// Returns `false` (STD) for northern-style rules (`s_k < e_k`, empty DST span) and for rules that
+/// tie in all 400 years (matching glibc and macOS libc), and `true` (DST) for southern-style rules
+/// (`e_k < s_k`, empty STD gap).
+priv fn tie_into_dst(d: PosixDst, std_off: i32, year: i32) -> bool {
+    for step in 1i32..=400i32 {
+        let k: i32 = year - step
+        let sk: i64 = rule_utc_secs(k, d.start, std_off)
+        let ek: i64 = rule_utc_secs(k, d.end, d.info.offset_secs)
+        if sk != ek {
+            return ek < sk
+        }
+    }
+    false
+}
+
+priv fn posix_events_for_years(
+    d: PosixDst,
+    std_off: i32,
+    y_start: i32,
+    y_end: i32,
+) -> ([PosixEvent; 12], u64) {
+    let evs: [PosixEvent; 12] = [PosixEvent { t: 0i64, into_dst: false }; 12]
+    let len: u64 = 0u64
+    let last_tie_state: Option<bool> = .None
+    if y_start > y_end { return (evs, 0u64) }
+    let s: i64 = rule_utc_secs(y_start, d.start, std_off)
+    let e: i64 = rule_utc_secs(y_start, d.end, d.info.offset_secs)
+    for y in y_start..=y_end {
+        if s == e {
+            let tied: bool = match last_tie_state {
+                .Some(b) => b,
+                .None => {
+                    let b: bool = tie_into_dst(d, std_off, y)
+                    last_tie_state = .Some(b)
+                    b
+                }
+            }
+            insert_event(mut evs, mut len, s, tied)
+            if y < y_end {
+                s = rule_utc_secs(y + 1i32, d.start, std_off)
+                e = rule_utc_secs(y + 1i32, d.end, d.info.offset_secs)
+            }
+            continue
+        }
+        last_tie_state = .Some(e < s)
+        let s_next: i64 = rule_utc_secs(y + 1i32, d.start, std_off)
+        let e_next: i64 = rule_utc_secs(y + 1i32, d.end, d.info.offset_secs)
+        // Permanent DST (e.g. `J1/0,J365/25`, `0/0,J365/25`) and symmetric permanent STD: when one
+        // year's end reaches or passes the next year's start, omit the redundant turn-off event.
+        let skip_end: bool = s < e && e >= s_next
+        let skip_start: bool = e < s && s >= e_next
+        if !skip_start {
+            insert_event(mut evs, mut len, s, true)
+        }
+        if !skip_end {
+            insert_event(mut evs, mut len, e, false)
+        }
+        s = s_next
+        e = e_next
+    }
+    (evs, len)
+}
+
+/// Evaluates `f` at any `unix_secs: i64` without overflow by reducing modulo one 400-year
+/// proleptic Gregorian cycle (`1970..2370`).
+priv fn posix_is_dst_at(f: PosixTz, unix_secs: i64) -> bool {
+    let .Some(d) = f.dst else {
+        return false
+    }
+    let u: i64 = std.i64.rem_floor(unix_secs, GREGORIAN_CYCLE_SECS)
+    let year: i32 = std.time.civil_from_days(std.i64.div_floor(u, SECS_PER_DAY)).year
+    let (evs, ev_len) = posix_events_for_years(d, f.std_info.offset_secs, year - 2i32, year + 1i32)
+    let i: u64 = ev_len
+    while i > 0u64 {
+        i -= 1u64
+        if evs[i].t <= u {
+            return evs[i].into_dst
+        }
+    }
+    false
+}
+
+priv fn posix_offset_secs_at(f: PosixTz, unix_secs: i64) -> i32 {
+    if posix_is_dst_at(f, unix_secs) {
+        match f.dst {
+            .Some(d) => d.info.offset_secs,
+            .None => f.std_info.offset_secs,
+        }
+    } else {
+        f.std_info.offset_secs
+    }
+}
+
+priv fn posix_offset_at(f: PosixTz, unix_secs: i64) -> ZoneInfo {
+    if posix_is_dst_at(f, unix_secs) {
+        posix_dst_info(f)
+    } else {
+        f.std_info.clone()
+    }
+}
+
+/// Builds the chronological, merged constant-offset intervals of `f` near `local_secs`, clipped to
+/// `[handoff, +inf)` when `has_handoff` is true.
+priv fn posix_intervals_near(
+    f: PosixTz,
+    local_secs: i64,
+    has_handoff: bool,
+    handoff: i64,
+) -> Vec<PosixInterval> {
+    let max_off: i64 = posix_max_abs_offset(f)
+    let lo_p: i64 = local_secs.saturating_sub(max_off)
+    let hi_p: i64 = local_secs.saturating_add(max_off)
+    if has_handoff && handoff > hi_p {
+        return []
+    }
+    let .Some(d) = f.dst else {
+        return [PosixInterval {
+            start_inf: !has_handoff,
+            start: handoff,
+            end_inf: true,
+            end: 0i64,
+            is_dst: false,
+        }]
+    }
+
+    let rem: i64 = std.i64.rem_floor(local_secs, GREGORIAN_CYCLE_SECS)
+    let year: i32 = std.time.civil_from_days(std.i64.div_floor(rem, SECS_PER_DAY)).year
+    // Spanning `year - 3..=year + 2` ensures `evs[0]` is ~3 years before `rem` and `evs[last]` is
+    // ~2 years after `rem`, so every instant in `[lo_p, hi_p]` lies strictly inside `[evs[i-1], evs[i])`.
+    let (evs, ev_len) = posix_events_for_years(d, f.std_info.offset_secs, year - 3i32, year + 2i32)
+
+    let out: Vec<PosixInterval> = []
+    for i in 1u64..=ev_len {
+        let is_dst: bool = evs[i - 1u64].into_dst
+
+        let s_inf: bool = false
+        let s_val: i64 = 0i64
+        let s_diff: i64 = evs[i - 1u64].t - rem
+        let s_mapped: Option<i64> = try {
+            .Some(local_secs.checked_add(s_diff)?)
+        } catch {
+            std.Overflow { .. } => .None,
+        }
+        match s_mapped {
+            .Some(v) => s_val = v,
+            .None => if s_diff < 0i64 { s_inf = true } else { continue },
+        }
+
+        let e_inf: bool = i == ev_len
+        let e_val: i64 = 0i64
+        if !e_inf {
+            let e_diff: i64 = evs[i].t - rem
+            let e_mapped: Option<i64> = try {
+                .Some(local_secs.checked_add(e_diff)?)
+            } catch {
+                std.Overflow { .. } => .None,
+            }
+            match e_mapped {
+                .Some(v) => e_val = v,
+                .None => if e_diff > 0i64 { e_inf = true } else { continue },
+            }
+        }
+
+        if has_handoff {
+            if !e_inf && e_val <= handoff {
+                continue
+            }
+            if s_inf || s_val < handoff {
+                s_inf = false
+                s_val = handoff
+            }
+        }
+
+        if !s_inf && !e_inf && s_val >= e_val {
+            continue
+        }
+        if !e_inf && e_val < lo_p {
+            continue
+        }
+        if !s_inf && s_val > hi_p {
+            continue
+        }
+
+        if out.len() > 0u64 {
+            let last_idx: u64 = out.len() - 1u64
+            if out[last_idx].is_dst == is_dst {
+                out[last_idx] = PosixInterval {
+                    start_inf: out[last_idx].start_inf,
+                    start: out[last_idx].start,
+                    end_inf: e_inf,
+                    end: e_val,
+                    is_dst,
+                }
+                continue
+            }
+        }
+        out.push(PosixInterval { start_inf: s_inf, start: s_val, end_inf: e_inf, end: e_val, is_dst })
+    }
+    out
+}

@@ -1,0 +1,8 @@
+/// `tu`: token usage reports for AI coding tools, read from their local logs.
+Package {
+    name: "tu"
+    src: "."
+    entry: "tu.main"
+    deps: [Dep { name: "walk", caps: [.Env, .Fs], allow_ffi: true }]
+    ffi: Ffi {}
+}

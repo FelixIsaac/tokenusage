@@ -1,0 +1,424 @@
+/// Path byte normalization, Windows root prefixing, ancestor collection, and directory-entry sorting.
+namespace walk
+
+priv fn raw_bytes_from_str(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_str(s)
+    b
+}
+
+priv fn raw_bytes_from_slice(s: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
+    b.push_bytes(s)
+    b
+}
+
+priv fn raw_bytes_from_slice_p1(s: [u8]) -> std.bytes.Bytes { let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 1u64); b.push_bytes(s); b }
+
+
+@inline
+priv fn eq_ascii_ci_byte(a: u8, b: u8) -> bool {
+    let la: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+    let lb: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    la == lb
+}
+
+@derive(Copy)
+priv enum WinRootKind {
+    None,
+    DriveAbs,
+    DriveRel,
+    UncShare,
+    Verbatim,
+}
+
+@derive(Copy)
+priv struct WinRoot {
+    priv kind: WinRootKind,
+    priv root_len: u64,
+}
+
+/// Scans `\\server\share` (or `//server/share`) starting at `start` (right after `\\` or `//` or
+/// `\\?\UNC\`), returning the byte offset right after `share` (or `p.len` if incomplete).
+@overflow(wrap)
+priv fn win_unc_share_end(p: [u8], start: u64, allow_fwd: bool) -> u64 {
+    let i: u64 = start
+    let s_start: u64 = i
+    while i < p.len && p[i] != 92u8 && !(allow_fwd && p[i] == 47u8) { i = i + 1u64 }
+    if i == s_start || i >= p.len { return p.len }
+    i = i + 1u64
+    let sh_start: u64 = i
+    while i < p.len && p[i] != 92u8 && !(allow_fwd && p[i] == 47u8) { i = i + 1u64 }
+    if i == sh_start { return p.len }
+    i
+}
+
+/// Classifies a Windows path root prefix (`\\?\...`, `\\.\...`, `\\server\share`, `//server/share`,
+/// `C:/...`, `C:\...`, `C:...`). Always returns `WinRootKind.None` under `std.path.PathFlavor.Posix`.
+priv fn win_root_prefix(p: [u8], flavor: std.path.PathFlavor) -> WinRoot {
+    if flavor is .Posix {
+        return WinRoot { kind: WinRootKind.None, root_len: 0u64 }
+    }
+    if p.len >= 4u64 && p[0u64] == 92u8 && p[1u64] == 92u8 && (p[2u64] == 63u8 || p[2u64] == 46u8) && p[3u64] == 92u8 {
+        if p.len >= 8u64
+            && eq_ascii_ci_byte(p[4u64], 85u8)
+            && eq_ascii_ci_byte(p[5u64], 78u8)
+            && eq_ascii_ci_byte(p[6u64], 67u8)
+            && p[7u64] == 92u8
+        {
+            let sh_end: u64 = win_unc_share_end(p, 8u64, false)
+            return WinRoot { kind: WinRootKind.Verbatim, root_len: sh_end }
+        }
+        if p.len >= 7u64 && std.text.is_ascii_alpha(p[4u64]) && p[5u64] == 58u8 && p[6u64] == 92u8 {
+            return WinRoot { kind: WinRootKind.Verbatim, root_len: 7u64 }
+        }
+        return WinRoot { kind: WinRootKind.Verbatim, root_len: 4u64 }
+    }
+    if p.len >= 2u64 && std.path.is_sep_in(std.path.PathFlavor.Windows, p[0u64]) && std.path.is_sep_in(std.path.PathFlavor.Windows, p[1u64]) {
+        let sh_end: u64 = win_unc_share_end(p, 2u64, true)
+        return WinRoot { kind: WinRootKind.UncShare, root_len: sh_end }
+    }
+    if p.len >= 2u64 && std.text.is_ascii_alpha(p[0u64]) && p[1u64] == 58u8 {
+        if p.len >= 3u64 && std.path.is_sep_in(std.path.PathFlavor.Windows, p[2u64]) {
+            return WinRoot { kind: WinRootKind.DriveAbs, root_len: 3u64 }
+        }
+        return WinRoot { kind: WinRootKind.DriveRel, root_len: 2u64 }
+    }
+    WinRoot { kind: WinRootKind.None, root_len: 0u64 }
+}
+
+/// Separator byte for joining onto `dir` under `flavor`: POSIX always uses `/`; Windows uses
+/// `/` when `dir` has `WinRootKind.None` and already contains `/` with zero `\\` (virtual
+/// `MemFs`/`SimFs` `/...` roots and forward-slash relative roots), and `\\` for native Windows
+/// roots (`C:\...`, `C:...`, `\\server\share`, `\\?\...`, `foo\bar`).
+priv fn join_sep_for_bytes_in(dir: [u8], flavor: std.path.PathFlavor) -> u8 {
+    match flavor {
+        .Posix => 47u8,
+        .Windows => {
+            let dr: WinRoot = win_root_prefix(dir, std.path.PathFlavor.Windows)
+            if dr.kind is .None {
+                let has_fwd: bool = false
+                let has_back: bool = false
+                for i in 0u64..dir.len {
+                    if dir[i] == 47u8 { has_fwd = true }
+                    else if dir[i] == 92u8 { has_back = true; break }
+                }
+                if has_fwd && !has_back { return 47u8 }
+            }
+            92u8
+        }
+    }
+}
+
+priv fn join_path_bytes_in(dir: [u8], name: [u8], flavor: std.path.PathFlavor) -> std.bytes.Bytes {
+    let nr: WinRoot = win_root_prefix(name, flavor)
+    if name.len > 0u64 && (std.path.is_sep_in(flavor, name[0u64]) || !(nr.kind is .None)) {
+        return raw_bytes_from_slice(name)
+    }
+    if dir.len == 0u64 { return raw_bytes_from_slice(name) }
+    let sep: u8 = join_sep_for_bytes_in(dir, flavor)
+    let bare_drive: bool = (flavor is .Windows) && dir.len == 2u64 && std.text.is_ascii_alpha(dir[0u64]) && dir[1u64] == 58u8
+    let need_sep: bool = !bare_drive && !std.path.is_sep_in(flavor, dir[dir.len - 1u64]) && name.len > 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir.len + name.len + (if need_sep { 1u64 } else { 0u64 }))
+    out.push_bytes(dir)
+    if need_sep { out.push_byte(sep) }
+    out.push_bytes(name)
+    out
+}
+
+/// Joins two raw OS path slices with a single separator when needed.
+pub fn join_path_bytes(dir: [u8], name: [u8]) -> std.bytes.Bytes {
+    join_path_bytes_in(dir, name, std.path.host_flavor())
+}
+
+@inline
+priv fn join_prefixed_bytes(prefix: [u8], name: [u8]) -> std.bytes.Bytes {
+    if prefix.len == 0u64 { return raw_bytes_from_slice(name) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len + name.len)
+    out.push_bytes(prefix); out.push_bytes(name); out
+}
+
+priv fn append_trailing_slash_bytes(mut out: std.bytes.Bytes) {
+    let s: [u8] = out.view_of()
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if s.len == 0u64 || std.path.is_sep_in(flavor, s[s.len - 1u64]) { return }
+    if (flavor is .Windows) && s.len == 2u64 && std.text.is_ascii_alpha(s[0u64]) && s[1u64] == 58u8 { return }
+    let sep: u8 = join_sep_for_bytes_in(s, flavor)
+    out.push_byte(sep)
+}
+
+priv fn leaf_of_bytes_in(path: [u8], flavor: std.path.PathFlavor) -> [u8] {
+    let wr: WinRoot = win_root_prefix(path, flavor)
+    let floor: u64 = match wr.kind {
+        .DriveAbs | .DriveRel | .UncShare | .Verbatim => if wr.root_len > 0u64 { wr.root_len } else { 1u64 },
+        .None => 1u64,
+    }
+    let end: u64 = path.len
+    while end > floor && std.path.is_sep_in(flavor, path[end - 1u64]) { end = end - 1u64 }
+    if !(wr.kind is .None) && end <= wr.root_len {
+        return path[0..end]
+    }
+    let i: u64 = end
+    while i > wr.root_len {
+        i = i - 1u64
+        if std.path.is_sep_in(flavor, path[i]) {
+            return if i + 1u64 < end { path[i + 1u64..end] } else { path[0..end] }
+        }
+    }
+    path[wr.root_len..end]
+}
+
+/// Returns the final path component of raw OS path `path`, stripping trailing path separators.
+pub fn leaf_of_bytes(path: [u8]) -> [u8] {
+    leaf_of_bytes_in(path, std.path.host_flavor())
+}
+
+/// Formats arbitrary raw OS path bytes for diagnostics without altering any syscall operand.
+priv fn lossy_path_bytes(raw: [u8]) -> str { std.text.from_utf8_lossy(raw) }
+
+priv fn raw_to_entry(move e: RawEntry) -> Entry {
+    let RawEntry { path, rel, name, kind, depth } = move e
+    Entry {
+        path: std.bytes.Bytes.into_str_lossy(move path),
+        rel: std.bytes.Bytes.into_str_lossy(move rel),
+        name: std.bytes.Bytes.into_str_lossy(move name),
+        kind,
+        depth,
+    }
+}
+
+/// Collapses duplicate separators, `.`, and `..` segments on raw OS path bytes under `flavor`.
+/// On Windows, preserves drive prefixes (`C:/...`, `C:`), UNC share roots (`//server/share`),
+/// and `\\?\` / `\\.\` verbatim paths (without rewriting `\` to `/`).
+@overflow(wrap)
+priv fn normalize_raw_path_in(raw: [u8], flavor: std.path.PathFlavor) -> std.bytes.Bytes {
+    let wr: WinRoot = win_root_prefix(raw, flavor)
+    if wr.kind is .Verbatim {
+        return raw_bytes_from_slice(raw)
+    }
+    let abs: bool = match wr.kind {
+        .DriveAbs | .UncShare => true,
+        .DriveRel => false,
+        .Verbatim => true,
+        .None => raw.len > 0u64 && std.path.is_sep_in(flavor, raw[0u64]),
+    }
+    let segs: std.Vec<(u64, u64)> = std.Vec.new()
+    let i: u64 = match wr.kind {
+        .None => 0u64,
+        _ => wr.root_len,
+    }
+    while i < raw.len {
+        while i < raw.len && std.path.is_sep_in(flavor, raw[i]) { i = i + 1u64 }
+        if i >= raw.len { break }
+        let st: u64 = i
+        while i < raw.len && !std.path.is_sep_in(flavor, raw[i]) { i = i + 1u64 }
+        let slen: u64 = i - st
+        if slen == 1u64 && raw[st] == 46u8 { continue }
+        if slen == 2u64 && raw[st] == 46u8 && raw[st + 1u64] == 46u8 {
+            if segs.len() > 0u64 {
+                let last: (u64, u64) = segs[segs.len() - 1u64]
+                if !(last.1 - last.0 == 2u64 && raw[last.0] == 46u8 && raw[last.0 + 1u64] == 46u8) {
+                    segs.truncate(segs.len() - 1u64); continue
+                }
+            }
+            if abs { continue }
+        }
+        segs.push((st, i))
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len + 2u64)
+    match wr.kind {
+        .DriveAbs => {
+            out.push_bytes(raw[0..2])
+            out.push_byte(47u8)
+        },
+        .DriveRel => {
+            out.push_bytes(raw[0..2])
+        },
+        .UncShare => {
+            out.push_byte(47u8)
+            out.push_byte(47u8)
+            for p: u64 in 2u64..wr.root_len {
+                let b: u8 = raw[p]
+                out.push_byte(if b == 92u8 { 47u8 } else { b })
+            }
+            if segs.len() > 0u64 { out.push_byte(47u8) }
+        },
+        .Verbatim => (),
+        .None => if abs { out.push_byte(47u8) },
+    }
+    for k: u64 in 0..segs.len() {
+        if k > 0u64 { out.push_byte(47u8) }
+        out.push_bytes(raw[segs[k].0..segs[k].1])
+    }
+    if out.len() == 0u64 { out.push_byte(if abs { 47u8 } else { 46u8 }) }
+    out
+}
+
+priv fn normalize_raw_path(raw: [u8]) -> std.bytes.Bytes {
+    normalize_raw_path_in(raw, std.path.host_flavor())
+}
+
+/// Collects ancestor directories strictly above `canon` and bounded by the filesystem/share root
+/// (`"/"` on Unix; `"C:/"`, `"\\server\share"`, `"//server/share"`, or `"\\?\C:\"` on Windows),
+/// inner-to-outer, never emitting bare `"C:"` or `"\\server"`.
+@overflow(wrap)
+priv fn collect_ancestors_bytes_in(canon: [u8], flavor: std.path.PathFlavor) -> std.Vec<RawAncestor> {
+    let out: std.Vec<RawAncestor> = std.Vec.new()
+    let wr: WinRoot = win_root_prefix(canon, flavor)
+    let floor: u64 = match wr.kind {
+        .DriveAbs | .UncShare | .Verbatim => if wr.root_len > 0u64 { wr.root_len } else { 1u64 },
+        .DriveRel | .None => 1u64,
+    }
+    let pend_stop: u64 = match wr.kind {
+        .DriveAbs => 2u64,
+        .UncShare | .Verbatim => if wr.root_len > 0u64 { wr.root_len - 1u64 } else { 0u64 },
+        .DriveRel => 2u64,
+        .None => 0u64,
+    }
+    let end: u64 = canon.len
+    while end > floor && std.path.is_sep_in(flavor, canon[end - 1u64]) { end = end - 1u64 }
+    let prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    while end > floor {
+        let slash: u64 = end
+        while slash > 0u64 && !std.path.is_sep_in(flavor, canon[slash - 1u64]) { slash = slash - 1u64 }
+        if slash == 0u64 { break }
+        let leaf: [u8] = canon[slash..end]
+        let pend: u64 = slash - 1u64
+        while pend > pend_stop && std.path.is_sep_in(flavor, canon[pend - 1u64]) { pend = pend - 1u64 }
+        if pend <= pend_stop { break }
+        let next_pfx: std.bytes.Bytes = if prefix.len() == 0u64 { raw_bytes_from_slice(leaf) } else { join_path_bytes_in(leaf, prefix.view_of(), .Posix) }
+        out.push(RawAncestor { dir: raw_bytes_from_slice(canon[0..pend]), prefix: next_pfx.clone() })
+        prefix = next_pfx; end = pend
+    }
+    out
+}
+
+priv fn collect_ancestors_bytes(canon: [u8]) -> std.Vec<RawAncestor> {
+    collect_ancestors_bytes_in(canon, std.path.host_flavor())
+}
+
+/// Records `.git`, `.gitignore`, `.ignore`, or `.rgignore` from one leading-dot entry name.
+@inline
+priv fn record_dot_entry(leaf: [u8], kind: std.sys.FileKind, mut dm: DirMeta) {
+    if leaf.len == 4u64 && std.bytes.eq(leaf, b".git") { dm.local_git = std.Option.Some { value: kind } }
+    else if leaf.len == 10u64 && std.bytes.eq(leaf, b".gitignore") { dm.has_gitignore = true }
+    else if leaf.len == 7u64 && std.bytes.eq(leaf, b".ignore") { dm.has_ignore = true }
+    else if leaf.len == 9u64 && std.bytes.eq(leaf, b".rgignore") { dm.has_rgignore = true }
+    else if leaf.len == 9u64 && std.bytes.eq(leaf, b".fdignore") { dm.has_fdignore = true }
+}
+
+@inline
+@overflow(wrap)
+priv fn cmp_raw_item(slab: [u8], a: RawDirItem, b: RawDirItem) -> std.Ordering {
+    let as_: u64 = a.off.to_u64(); let al: u64 = a.len.to_u64()
+    let bs: u64 = b.off.to_u64(); let bl: u64 = b.len.to_u64()
+    if al > 0u64 && bl > 0u64 {
+        let x0: u8 = slab[as_]; let y0: u8 = slab[bs]
+        if x0 != y0 { return if x0 < y0 { std.Ordering.Less } else { std.Ordering.Greater } }
+    }
+    std.bytes.cmp(slab[as_..as_ + al], slab[bs..bs + bl])
+}
+
+@derive(Copy)
+priv struct SortKey { priv prefix: u64, priv idx: u32 }
+
+@inline
+@overflow(wrap)
+priv fn prefix_be8(slab: [u8], off: u64, len: u64) -> u64 {
+    if len >= 8u64 { return std.bytes.load_u64_be(slab, off) }
+    let v: u64 = 0u64
+    for i in 0u64..len { v = (v << 8u64) | slab[off + i].to_u64() }
+    v << ((8u64 - len) * 8u64)
+}
+
+@overflow(wrap)
+priv fn key_tail_lt(slab: [u8], items: [RawDirItem], a: SortKey, b: SortKey) -> bool {
+    let ia: RawDirItem = items[a.idx.to_u64()]; let ib: RawDirItem = items[b.idx.to_u64()]
+    let al: u64 = ia.len.to_u64(); let bl: u64 = ib.len.to_u64()
+    if al > 8u64 && bl > 8u64 {
+        let as_: u64 = ia.off.to_u64(); let bs: u64 = ib.off.to_u64()
+        let o: std.Ordering = std.bytes.cmp(slab[as_ + 8u64..as_ + al], slab[bs + 8u64..bs + bl])
+        if !(o is std.Ordering.Equal) { return o is std.Ordering.Less }
+    }
+    if al != bl { al < bl } else { a.idx < b.idx }
+}
+
+@inline
+priv fn key_lt(slab: [u8], items: [RawDirItem], a: SortKey, b: SortKey) -> bool {
+    a.prefix < b.prefix || (a.prefix == b.prefix && key_tail_lt(slab, items, a, b))
+}
+
+@inline
+priv fn swap_key(mut keys: [SortKey], a: u64, b: u64) { let t: SortKey = keys[a]; keys[a] = keys[b]; keys[b] = t }
+
+@overflow(wrap)
+priv fn qsort_keys(slab: [u8], items: [RawDirItem], mut keys: [SortKey], lo_in: u64, hi_in: u64, depth_in: u64) -> bool {
+    let lo: u64 = lo_in; let hi: u64 = hi_in; let depth: u64 = depth_in
+    while hi - lo > 20u64 {
+        if depth == 0u64 { return false }
+        depth = depth - 1u64
+        let mid: u64 = lo + ((hi - lo) >> 1u64); let last: u64 = hi - 1u64
+        if key_lt(slab, items, keys[mid], keys[lo]) { swap_key(mut keys, lo, mid) }
+        if key_lt(slab, items, keys[last], keys[lo]) { swap_key(mut keys, lo, last) }
+        if key_lt(slab, items, keys[last], keys[mid]) { swap_key(mut keys, mid, last) }
+        let pivot: SortKey = keys[mid]; let i: u64 = lo; let j: u64 = last
+        loop {
+            while key_lt(slab, items, keys[i], pivot) { i = i + 1u64 }
+            while key_lt(slab, items, pivot, keys[j]) { j = j - 1u64 }
+            if i >= j { break }
+            swap_key(mut keys, i, j); i = i + 1u64; j = j - 1u64
+        }
+        let sp: u64 = j + 1u64
+        if sp - lo < hi - sp { if !qsort_keys(slab, items, mut keys, lo, sp, depth) { return false }; lo = sp }
+        else { if !qsort_keys(slab, items, mut keys, sp, hi, depth) { return false }; hi = sp }
+    }
+    for i: u64 in lo + 1u64..hi {
+        let cur: SortKey = keys[i]; let j: u64 = i
+        while j > lo && key_lt(slab, items, cur, keys[j - 1u64]) { keys[j] = keys[j - 1u64]; j = j - 1u64 }
+        keys[j] = cur
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn sift_down_keys(slab: [u8], items: [RawDirItem], mut kv: [SortKey], start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let ch: u64 = root * 2u64 + 1u64
+        if ch >= end { break }
+        let big: u64 = if ch + 1u64 < end && key_lt(slab, items, kv[ch], kv[ch + 1u64]) { ch + 1u64 } else { ch }
+        if !key_lt(slab, items, kv[root], kv[big]) { break }
+        swap_key(mut kv, root, big); root = big
+    }
+}
+
+/// Lexicographically sorts `items` by their name slice in `slab` without indirect closure calls.
+@overflow(wrap)
+priv fn sort_raw_items(slab: [u8], mut items: std.Vec<RawDirItem>) {
+    let n: u64 = items.len()
+    if n <= 16u64 {
+        let iv: [RawDirItem] = items.slice_mut(0u64, n)
+        for i: u64 in 1u64..n {
+            let cur: RawDirItem = iv[i]; let j: u64 = i
+            while j > 0u64 && (cmp_raw_item(slab, cur, iv[j - 1u64]) is std.Ordering.Less) { iv[j] = iv[j - 1u64]; j = j - 1u64 }
+            iv[j] = cur
+        }
+        return
+    }
+    let keys: std.Vec<SortKey> = std.Vec.with_capacity(n)
+    for i: u64 in 0u64..n {
+        let it: RawDirItem = items[i]
+        keys.push(SortKey { prefix: prefix_be8(slab, it.off.to_u64(), it.len.to_u64()), idx: i.to_u32() })
+    }
+    let kv: [SortKey] = keys.slice_mut(0u64, n)
+    let iv_ro: [RawDirItem] = items.view_of()
+    if !qsort_keys(slab, iv_ro, mut kv, 0u64, n, 128u64) {
+        let s: u64 = n >> 1u64
+        while s > 0u64 { s -= 1u64; sift_down_keys(slab, iv_ro, mut kv, s, n) }
+        let e: u64 = n
+        while e > 1u64 { e -= 1u64; swap_key(mut kv, 0u64, e); sift_down_keys(slab, iv_ro, mut kv, 0u64, e) }
+    }
+    let out: std.Vec<RawDirItem> = std.Vec.with_capacity(n)
+    for i: u64 in 0u64..n { out.push(items[kv[i].idx.to_u64()]) }
+    items = out
+}

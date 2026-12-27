@@ -1,0 +1,28 @@
+/// Built-in prices per million tokens. Made by tools/make_prices.py from src/types.rs; do not edit.
+namespace tu
+
+fn default_prices() -> Vec<(str, Rate)> {
+    let t: Vec<(str, Rate)> = []
+    t.push(("claude-opus", Rate { base: Rates { inp: 15.0f64, out: 75.0f64, cw: 18.75f64, cw1: 30.0f64, cr: 1.5f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("claude-sonnet", Rate { base: Rates { inp: 3.0f64, out: 15.0f64, cw: 3.75f64, cw1: 6.0f64, cr: 0.3f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("claude-haiku", Rate { base: Rates { inp: 0.8f64, out: 4.0f64, cw: 1.0f64, cw1: 1.6f64, cr: 0.08f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("claude-3-7-sonnet", Rate { base: Rates { inp: 3.0f64, out: 15.0f64, cw: 3.75f64, cw1: 6.0f64, cr: 0.3f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("claude-3-5-sonnet", Rate { base: Rates { inp: 3.0f64, out: 15.0f64, cw: 3.75f64, cw1: 6.0f64, cr: 0.3f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("claude-3-5-haiku", Rate { base: Rates { inp: 0.8f64, out: 4.0f64, cw: 1.0f64, cw1: 1.6f64, cr: 0.08f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("claude-3-haiku", Rate { base: Rates { inp: 0.25f64, out: 1.25f64, cw: 0.3f64, cw1: 0.5f64, cr: 0.03f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("claude-3-opus", Rate { base: Rates { inp: 15.0f64, out: 75.0f64, cw: 18.75f64, cw1: 30.0f64, cr: 1.5f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("gemini-3.1-pro", Rate { base: Rates { inp: 2.0f64, out: 12.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.2f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("gemini-3-pro", Rate { base: Rates { inp: 1.25f64, out: 5.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.3f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("gemini-3.6-flash", Rate { base: Rates { inp: 0.1f64, out: 0.4f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.025f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("gemini-2.5-flash", Rate { base: Rates { inp: 0.1f64, out: 0.4f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.025f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("gemini-flash", Rate { base: Rates { inp: 0.1f64, out: 0.4f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.025f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("gemini-pro", Rate { base: Rates { inp: 1.25f64, out: 5.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.3f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("gpt-5-codex", Rate { base: Rates { inp: 1.5f64, out: 6.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.0f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("gpt-5", Rate { base: Rates { inp: 1.25f64, out: 10.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.0f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .None }))
+    t.push(("grok-4.5", Rate { base: Rates { inp: 2.0f64, out: 6.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.3f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .Some(Long { over: 200000u64, base: Rates { inp: 4.0f64, out: 12.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.6f64, rs: 0.0f64 } }) }))
+    t.push(("grok-4.6", Rate { base: Rates { inp: 2.0f64, out: 6.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.5f64, rs: 0.0f64 }, fast: .None, ultra: .None, tiers: [], long: .Some(Long { over: 200000u64, base: Rates { inp: 4.0f64, out: 12.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 1.0f64, rs: 0.0f64 } }) }))
+    t.push(("claude-opus-5-5", Rate { base: Rates { inp: 4.0f64, out: 20.0f64, cw: 5.0f64, cw1: 8.0f64, cr: 0.2f64, rs: 0.0f64 }, fast: .Some(Rates { inp: 8.0f64, out: 40.0f64, cw: 10.0f64, cw1: 16.0f64, cr: 0.4f64, rs: 0.0f64 }), ultra: .None, tiers: [], long: .None }))
+    t.push(("gpt-5.4", Rate { base: Rates { inp: 2.5f64, out: 15.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.25f64, rs: 0.0f64 }, fast: .Some(Rates { inp: 5.0f64, out: 30.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.5f64, rs: 0.0f64 }), ultra: .None, tiers: [Tier { over: 272000u64, base: Rates { inp: 5.0f64, out: 22.5f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.5f64, rs: 0.0f64 }, fast: .Some(Rates { inp: 10.0f64, out: 45.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 1.0f64, rs: 0.0f64 }), ultra: .None }], long: .None }))
+    t.push(("gpt-5.3-codex", Rate { base: Rates { inp: 1.75f64, out: 14.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.175f64, rs: 0.0f64 }, fast: .Some(Rates { inp: 3.5f64, out: 28.0f64, cw: 0.0f64, cw1: 0.0f64, cr: 0.35f64, rs: 0.0f64 }), ultra: .None, tiers: [], long: .None }))
+    t
+}

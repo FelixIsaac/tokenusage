@@ -1,0 +1,728 @@
+/// RFC 8536 / RFC 9636 TZif (v1–v4) binary reader and time-zone queries.
+///
+/// All parsing and queries in this file are pure (`needs {}`), zero-`unsafe`, and zero-FFI.
+/// Transitions are stored in 64-bit Unix seconds; timestamps at or after the final explicit
+/// transition are evaluated with the trailing POSIX TZ footer when present.
+namespace time
+
+/// Maximum TZif byte payload accepted by [[TimeZone.parse]] and [[load_from_dir]] (1 MiB).
+pub const MAX_TZIF_BYTES: u64 = 1_048_576
+
+priv const HEADER_LEN: u64 = 44
+priv const MAX_TYPE_COUNT: u64 = 256
+priv const TTINFO_LEN: u64 = 6
+priv const SECS_PER_DAY: i64 = 86_400
+priv const NS_PER_SEC: i64 = 1_000_000_000
+priv const TZIF_MAGIC: u32 = 0x545a_6966
+
+/// Why a TZif buffer, POSIX TZ footer, or zone name was rejected.
+@derive(Eq, Show, Copy)
+pub enum TzErrorKind {
+    /// Input exceeds [[MAX_TZIF_BYTES]].
+    TooLarge
+    /// Input ended before the header, body, or second TZif block completed.
+    Truncated
+    /// Missing `"TZif"` magic header.
+    BadMagic
+    /// Version byte is not NUL (v1), `'2'`, `'3'`, `'4'`, or the v2+ header mismatched v1.
+    UnsupportedVersion
+    /// Header counts violate RFC 8536 (`typecnt == 0`, `typecnt > 256`, `charcnt == 0`, or indicator count mismatch).
+    InvalidHeader
+    /// The parsed TZif data block contains leap-second records (`leapcnt != 0`, e.g. `right/*`),
+    /// whose transitions are stored in UNIX leap time rather than POSIX Unix seconds.
+    UnsupportedLeapSeconds
+    /// Transition times are not strictly increasing.
+    UnsortedTransitions
+    /// A transition's local-time type index is `>= typecnt`.
+    InvalidTypeIndex
+    /// A local-time type record carries `utoff == i32.MIN` (forbidden by RFC 8536).
+    InvalidOffset
+    /// A local-time type record carries an `isdst` byte other than `0` or `1`.
+    InvalidIsDst
+    /// A local-time type record's `desigidx` is `>= charcnt`.
+    InvalidDesigIndex
+    /// A designation string is not NUL-terminated within `charcnt`.
+    UnterminatedAbbrev
+    /// A designation string is not valid UTF-8.
+    InvalidAbbrev
+    /// A `std`/`wall` or `UT`/`local` indicator byte is neither `0` nor `1`.
+    InvalidIndicator
+    /// Unexpected trailing bytes after a v1 TZif data block.
+    TrailingData
+    /// Missing newline wrapper, embedded NUL/newline, or malformed POSIX TZ footer.
+    InvalidFooter
+    /// Zone name failed path-traversal or ASCII validation.
+    InvalidZoneName
+}
+
+/// A typed failure returned by [[TimeZone.parse]], [[load_from_dir]], or [[load_system]].
+@derive(Eq, Show, Copy)
+pub struct TzError {
+    /// Category of the failure.
+    pub kind: TzErrorKind
+    /// Byte offset in the input (or zone name) where the failure was detected.
+    pub offset: u64
+}
+
+/// The active UTC offset, DST flag, and designation at a single instant.
+@derive(Eq, Show)
+pub struct ZoneInfo {
+    /// Offset in seconds east of UTC (negative west of UTC).
+    pub offset_secs: i32
+    /// Whether daylight saving time is in effect.
+    pub is_dst: bool
+    /// Time-zone designation (for example `"EST"`, `"EDT"`, `"UTC"`, `"+0530"`).
+    pub abbrev: str
+}
+
+/// Result of resolving a local wall-clock time in a [[TimeZone]].
+@derive(Eq, Show)
+pub enum LocalResolve {
+    /// Exactly one UTC instant maps to this local time.
+    Unique(ZoneInfo)
+    /// Fall-back fold: two (or more) UTC instants map to this local time (`earlier` before `later`).
+    Ambiguous {
+        earlier: ZoneInfo
+        later: ZoneInfo
+    }
+    /// Spring-forward gap: no UTC instant maps to this local time.
+    ///
+    /// `gap_secs` is `i64` because RFC 8536 `utoff` spans `i32` (`[-2^31 + 1, 2^31 - 1]`), whose
+    /// difference can exceed `i32.MAX`.
+    Gap {
+        before: ZoneInfo
+        after: ZoneInfo
+        gap_secs: i64
+    }
+}
+
+@derive(Copy)
+priv struct LocalType {
+    priv offset_secs: i32
+    priv is_dst: bool
+    priv abbrev_start: u64
+    priv abbrev_len: u64
+}
+
+/// A parsed or fixed-offset time zone.
+pub struct TimeZone {
+    priv version_num: Option<u8>
+    priv transitions: Vec<i64>
+    priv transition_types: Vec<u8>
+    priv types: Vec<LocalType>
+    priv abbrevs: Vec<u8>
+    priv footer_rule: Option<PosixTz>
+    priv max_abs_offset: i64
+}
+
+@derive(Copy)
+priv struct TzHeader {
+    priv version: u8
+    priv isutcnt: u64
+    priv isstdcnt: u64
+    priv leapcnt: u64
+    priv timecnt: u64
+    priv typecnt: u64
+    priv charcnt: u64
+}
+
+@derive(Copy)
+priv struct BlockLayout {
+    priv trans_off: u64
+    priv idx_off: u64
+    priv ttinfo_off: u64
+    priv chars_off: u64
+    priv isstd_off: u64
+    priv isut_off: u64
+    priv end_off: u64
+}
+
+/// Returns the fixed UTC time zone (`+00:00`, `"UTC"`).
+pub fn TimeZone.utc() -> TimeZone {
+    TimeZone.fixed(0i32, "UTC")
+}
+
+/// Returns a fixed-offset time zone with no transitions and `is_dst = false`.
+pub fn TimeZone.fixed(offset_secs: i32, abbrev: str) -> TimeZone {
+    let w = std.bytes.Writer.with_capacity(abbrev.len())
+    w.push_bytes(abbrev)
+    let abbrevs: Vec<u8> = w.into_vec()
+    let types: Vec<LocalType> = [LocalType { offset_secs, is_dst: false, abbrev_start: 0u64, abbrev_len: abbrev.len() }]
+    TimeZone {
+        version_num: .None,
+        transitions: [],
+        transition_types: [],
+        types,
+        abbrevs,
+        footer_rule: .None,
+        max_abs_offset: abs_i32_to_i64(offset_secs),
+    }
+}
+
+/// Returns the TZif format version (`1`–`4`) for parsed zones, or `.None` for [[TimeZone.utc]] and
+/// [[TimeZone.fixed]].
+pub fn TimeZone.version(tz: TimeZone) -> Option<u8> {
+    tz.version_num
+}
+
+/// Returns the number of explicit transition instants stored in `tz`.
+pub fn TimeZone.transition_count(tz: TimeZone) -> u64 {
+    tz.transitions.len()
+}
+
+/// Returns the non-empty trailing POSIX TZ footer string, if one was present.
+pub fn TimeZone.footer(tz: TimeZone) -> Option<str> {
+    match tz.footer_rule {
+        .Some(f) => .Some(f.raw.clone()),
+        .None => .None,
+    }
+}
+
+/// Parses an RFC 8536 / RFC 9636 TZif (v1–v4) byte slice.
+///
+/// Leap-second files (`leapcnt != 0` in the parsed block, such as `right/*`) are rejected with
+/// [[TzErrorKind.UnsupportedLeapSeconds]] because their transitions are encoded in UNIX leap time
+/// rather than POSIX Unix seconds.
+///
+/// For compatibility, v2 footers accept v3+ signed `-167..=167` transition hours (an RFC 8536 /
+/// RFC 9636 section 3.3.2 relaxation).
+pub fn TimeZone.parse(bytes: [u8]) -> TimeZone fails { TzError } {
+    tz_fail_if(bytes.len() > MAX_TZIF_BYTES, .TooLarge, bytes.len())?
+    let h1: TzHeader = parse_header(bytes, 0u64)?
+    let b1: BlockLayout = compute_layout(0u64, h1, 4u64, bytes.len())?
+
+    if h1.version == 1u8 {
+        tz_fail_if(b1.end_off != bytes.len(), .TrailingData, b1.end_off)?
+        return parse_data_block(bytes, h1, b1, 4u64, .None)?
+    }
+
+    let v2_off: u64 = b1.end_off
+    let h2: TzHeader = parse_header(bytes, v2_off)?
+    tz_fail_if(h2.version != h1.version, .UnsupportedVersion, v2_off + 4u64)?
+    let b2: BlockLayout = compute_layout(v2_off, h2, 8u64, bytes.len())?
+    let footer: Option<PosixTz> = parse_footer(bytes, b2.end_off)?
+    parse_data_block(bytes, h2, b2, 8u64, move footer)?
+}
+
+/// Returns the active `tz.types` index at `unix_secs`, or `None` when `tz.footer_rule` governs.
+priv fn resolve_type_at(tz: TimeZone, unix_secs: i64) -> Option<u64> {
+    let n: u64 = tz.transitions.len()
+    if n == 0u64 {
+        return if tz.footer_rule is .Some { .None } else { .Some(0u64) }
+    }
+    if unix_secs < tz.transitions[0u64] {
+        return .Some(0u64)
+    }
+    if unix_secs >= tz.transitions[n - 1u64] {
+        return if tz.footer_rule is .Some { .None } else { .Some(tz.transition_types[n - 1u64].to_u64()) }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if tz.transitions[mid] <= unix_secs {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    .Some(tz.transition_types[lo].to_u64())
+}
+
+/// Returns the active [[ZoneInfo]] at `unix_secs` (seconds since `1970-01-01T00:00:00Z`).
+///
+/// Per RFC 8536 / RFC 9636 §3.2, timestamps before the first transition (and zones with zero
+/// transitions and no footer) use time type `0`.
+pub fn TimeZone.offset_at(tz: TimeZone, unix_secs: i64) -> ZoneInfo {
+    match resolve_type_at(tz, unix_secs) {
+        .Some(idx) => zone_info_at(tz, idx),
+        .None => match tz.footer_rule {
+            .Some(f) => posix_offset_at(f, unix_secs),
+            .None => zone_info_at(tz, 0u64),
+        },
+    }
+}
+
+/// Returns the active [[ZoneInfo]] at `t`.
+pub fn TimeZone.offset_at_timestamp(tz: TimeZone, t: std.time.Timestamp) -> ZoneInfo {
+    tz.offset_at(std.i64.div_floor(t.ns, NS_PER_SEC))
+}
+
+/// Converts `t` into a local [[std.time.DateTime]] using `tz`'s offset at `t`.
+pub fn TimeZone.date_time_at(tz: TimeZone, t: std.time.Timestamp) -> std.time.DateTime {
+    let unix_secs: i64 = std.i64.div_floor(t.ns, NS_PER_SEC)
+    let offset_secs: i32 = match resolve_type_at(tz, unix_secs) {
+        .Some(idx) => tz.types[idx].offset_secs,
+        .None => match tz.footer_rule {
+            .Some(f) => posix_offset_secs_at(f, unix_secs),
+            .None => tz.types[0u64].offset_secs,
+        },
+    }
+    std.time.at_offset(t, offset_secs.to_i64())
+}
+
+/// Resolves a local wall-clock timestamp (expressed as seconds since `1970-01-01T00:00:00` local
+/// time) to a [[LocalResolve]].
+pub fn TimeZone.resolve_local(tz: TimeZone, local_unix_secs: i64) -> LocalResolve {
+    let lo: i64 = local_unix_secs.saturating_sub(tz.max_abs_offset)
+    let hi: i64 = local_unix_secs.saturating_add(tz.max_abs_offset)
+
+    let first_match: Option<ZoneRef> = .None
+    let last_match: Option<ZoneRef> = .None
+    let gap: Option<GapRef> = .None
+
+    let n: u64 = tz.transitions.len()
+    let has_footer: bool = tz.footer_rule is .Some(_)
+
+    // 1. Scan explicit-table intervals overlapping `[lo, hi]` using lightweight `ZoneRef` values
+    // (no designation allocation or UTF-8 decode until returning the winning 1 or 2 entries).
+    // When a POSIX footer is present and `n > 0`, `transitions[n - 1]` hands off to the footer, so
+    // the explicit table owns `(-inf, transitions[n - 1])` (`n` intervals: `0..n`).
+    // Without a footer, the explicit table owns all of `(-inf, +inf)` (`n + 1` intervals: `0..=n`).
+    let expl_count: u64 = if has_footer && n > 0u64 { n } else { n + 1u64 }
+    let has_expl: bool = !(has_footer && n == 0u64)
+
+    if has_expl {
+        let start_k: u64 = if tz.max_abs_offset > 0i64 && local_unix_secs < std.i64.MIN + tz.max_abs_offset {
+            0u64
+        } else {
+            first_interval_covering(tz.transitions, n, lo)
+        }
+        let prev_ref: Option<ZoneRef> = if start_k > 0u64 { .Some(explicit_interval_ref(tz, start_k - 1u64)) } else { .None }
+        let k: u64 = start_k
+        while k < expl_count {
+            let a_inf: bool = k == 0u64
+            let a: i64 = if a_inf { 0i64 } else { tz.transitions[k - 1u64] }
+            let b_inf: bool = k == n
+            let b: i64 = if b_inf { 0i64 } else { tz.transitions[k] }
+            let z: ZoneRef = explicit_interval_ref(tz, k)
+
+            if !a_inf {
+                if prev_ref is .Some(pz) {
+                    if gap is .None && in_gap(local_unix_secs, a, pz.offset_secs, z.offset_secs) {
+                        gap = .Some(GapRef {
+                            before: pz,
+                            after: z,
+                            gap_secs: z.offset_secs.to_i64() - pz.offset_secs.to_i64(),
+                        })
+                    }
+                }
+            }
+            if interval_contains_local(a_inf, a, b_inf, b, z.offset_secs, local_unix_secs) {
+                record_match(mut first_match, mut last_match, z)
+            }
+            prev_ref = .Some(z)
+            if !b_inf && b > hi {
+                break
+            }
+            k += 1u64
+        }
+    }
+
+    // 2. Scan POSIX footer intervals overlapping the footer's offset window.
+    if tz.footer_rule is .Some(f) {
+        let std_ref = ZoneRef { offset_secs: f.std_info.offset_secs, slot: .FooterStd }
+        let dst_off: i32 = match f.dst {
+            .Some(d) => d.info.offset_secs,
+            .None => f.std_info.offset_secs,
+        }
+        let dst_ref = ZoneRef { offset_secs: dst_off, slot: .FooterDst }
+
+        let has_handoff: bool = n > 0u64
+        let handoff: i64 = if has_handoff { tz.transitions[n - 1u64] } else { 0i64 }
+
+        // Check a potential gap right at the handoff from the last explicit interval to the footer.
+        if has_handoff && gap is .None && handoff >= lo && handoff <= hi {
+            let before_ref: ZoneRef = explicit_interval_ref(tz, n - 1u64)
+            let after_ref: ZoneRef = if posix_is_dst_at(f, handoff) { dst_ref } else { std_ref }
+            if in_gap(local_unix_secs, handoff, before_ref.offset_secs, after_ref.offset_secs) {
+                gap = .Some(GapRef {
+                    before: before_ref,
+                    after: after_ref,
+                    gap_secs: after_ref.offset_secs.to_i64() - before_ref.offset_secs.to_i64(),
+                })
+            }
+        }
+
+        let intervals: Vec<PosixInterval> = posix_intervals_near(f, local_unix_secs, has_handoff, handoff)
+        let prev_pref: Option<ZoneRef> = .None
+        for iv in intervals {
+            let z: ZoneRef = if iv.is_dst { dst_ref } else { std_ref }
+            if !iv.start_inf {
+                if prev_pref is .Some(pz) {
+                    if gap is .None && in_gap(local_unix_secs, iv.start, pz.offset_secs, z.offset_secs) {
+                        gap = .Some(GapRef {
+                            before: pz,
+                            after: z,
+                            gap_secs: z.offset_secs.to_i64() - pz.offset_secs.to_i64(),
+                        })
+                    }
+                }
+            }
+            if interval_contains_local(iv.start_inf, iv.start, iv.end_inf, iv.end, z.offset_secs, local_unix_secs) {
+                record_match(mut first_match, mut last_match, z)
+            }
+            prev_pref = .Some(z)
+        }
+    }
+
+    if first_match is .Some(first) {
+        if last_match is .Some(last) {
+            return .Ambiguous {
+                earlier: materialize_zone(tz, first),
+                later: materialize_zone(tz, last),
+            }
+        }
+        return .Unique(materialize_zone(tz, first))
+    }
+    if gap is .Some(g) {
+        return .Gap {
+            before: materialize_zone(tz, g.before),
+            after: materialize_zone(tz, g.after),
+            gap_secs: g.gap_secs,
+        }
+    }
+    .Unique(tz.offset_at(local_unix_secs))
+}
+
+/// Resolves a local civil [[std.time.DateTime]] (ignoring sub-second nanoseconds) in `tz`.
+pub fn TimeZone.resolve_civil(tz: TimeZone, dt: std.time.DateTime) -> LocalResolve {
+    let days: i64 = std.time.days_from_civil(dt.date)
+    let tod: i64 = dt.time.hour.to_i64() * 3600 + dt.time.minute.to_i64() * 60 + dt.time.second.to_i64()
+    tz.resolve_local(days * SECS_PER_DAY + tod)
+}
+
+priv fn abs_i32_to_i64(x: i32) -> i64 {
+    let v: i64 = x.to_i64()
+    if v < 0i64 { -v } else { v }
+}
+
+priv fn checked_add_u64(a: u64, b: u64, at: u64) -> u64 fails { TzError } {
+    try {
+        a.checked_add(b)?
+    } catch {
+        std.Overflow { .. } => fail TzError { kind: .Truncated, offset: at },
+    }
+}
+
+priv fn checked_mul_u64(a: u64, b: u64, at: u64) -> u64 fails { TzError } {
+    try {
+        a.checked_mul(b)?
+    } catch {
+        std.Overflow { .. } => fail TzError { kind: .Truncated, offset: at },
+    }
+}
+
+@inline(always)
+priv fn tz_fail_if(cond: bool, kind: TzErrorKind, offset: u64) fails { TzError } {
+    if cond { fail TzError { kind, offset } }
+}
+
+priv fn parse_header(bytes: [u8], off: u64) -> TzHeader fails { TzError } {
+    let end: u64 = checked_add_u64(off, HEADER_LEN, bytes.len())?
+    tz_fail_if(end > bytes.len(), .Truncated, bytes.len())?
+    tz_fail_if(std.bytes.load_u32_be(bytes, off) != TZIF_MAGIC, .BadMagic, off)?
+    let ver_byte: u8 = bytes[off + 4u64]
+    let version: u8 = match ver_byte {
+        0u8 => 1u8,
+        '2' => 2u8,
+        '3' => 3u8,
+        '4' => 4u8,
+        _ => fail TzError { kind: .UnsupportedVersion, offset: off + 4u64 },
+    }
+    let isutcnt: u64 = std.bytes.load_u32_be(bytes, off + 20u64).to_u64()
+    let isstdcnt: u64 = std.bytes.load_u32_be(bytes, off + 24u64).to_u64()
+    let leapcnt: u64 = std.bytes.load_u32_be(bytes, off + 28u64).to_u64()
+    let timecnt: u64 = std.bytes.load_u32_be(bytes, off + 32u64).to_u64()
+    let typecnt: u64 = std.bytes.load_u32_be(bytes, off + 36u64).to_u64()
+    let charcnt: u64 = std.bytes.load_u32_be(bytes, off + 40u64).to_u64()
+
+    tz_fail_if(typecnt == 0u64 || typecnt > MAX_TYPE_COUNT, .InvalidHeader, off + 36u64)?
+    tz_fail_if(charcnt == 0u64, .InvalidHeader, off + 40u64)?
+    tz_fail_if(isutcnt != 0u64 && isutcnt != typecnt, .InvalidHeader, off + 20u64)?
+    tz_fail_if(isstdcnt != 0u64 && isstdcnt != typecnt, .InvalidHeader, off + 24u64)?
+    TzHeader { version, isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt }
+}
+
+priv fn compute_layout(off: u64, h: TzHeader, time_size: u64, total_len: u64) -> BlockLayout fails { TzError } {
+    let trans_off: u64 = checked_add_u64(off, HEADER_LEN, total_len)?
+    let trans_len: u64 = checked_mul_u64(h.timecnt, time_size, total_len)?
+    let idx_off: u64 = checked_add_u64(trans_off, trans_len, total_len)?
+    let ttinfo_off: u64 = checked_add_u64(idx_off, h.timecnt, total_len)?
+    let ttinfo_len: u64 = checked_mul_u64(h.typecnt, TTINFO_LEN, total_len)?
+    let chars_off: u64 = checked_add_u64(ttinfo_off, ttinfo_len, total_len)?
+    let leap_off: u64 = checked_add_u64(chars_off, h.charcnt, total_len)?
+    let leap_len: u64 = checked_mul_u64(h.leapcnt, time_size + 4u64, total_len)?
+    let isstd_off: u64 = checked_add_u64(leap_off, leap_len, total_len)?
+    let isut_off: u64 = checked_add_u64(isstd_off, h.isstdcnt, total_len)?
+    let end_off: u64 = checked_add_u64(isut_off, h.isutcnt, total_len)?
+    tz_fail_if(end_off > total_len, .Truncated, total_len)?
+    BlockLayout { trans_off, idx_off, ttinfo_off, chars_off, isstd_off, isut_off, end_off }
+}
+
+priv fn parse_data_block(
+    bytes: [u8],
+    h: TzHeader,
+    b: BlockLayout,
+    time_size: u64,
+    move footer_rule: Option<PosixTz>,
+) -> TimeZone fails { TzError } {
+    tz_fail_if(h.leapcnt != 0u64, .UnsupportedLeapSeconds, b.trans_off - 16u64)?
+
+    let transitions: Vec<i64> = Vec.with_capacity<i64>(h.timecnt)
+    let transition_types: Vec<u8> = Vec.with_capacity_u8(h.timecnt)
+    let prev_t: i64 = 0i64
+    for i in 0u64..h.timecnt {
+        let t_off: u64 = b.trans_off + i * time_size
+        let t: i64 = if time_size == 4u64 {
+            std.bytes.load_i32_be(bytes, t_off).to_i64()
+        } else {
+            std.bytes.load_i64_be(bytes, t_off)
+        }
+        tz_fail_if(i > 0u64 && t <= prev_t, .UnsortedTransitions, t_off)?
+        prev_t = t
+        transitions.push(t)
+        let tidx: u8 = bytes[b.idx_off + i]
+        tz_fail_if(tidx.to_u64() >= h.typecnt, .InvalidTypeIndex, b.idx_off + i)?
+        transition_types.push(tidx)
+    }
+
+    let chars_end: u64 = b.chars_off + h.charcnt
+    // RFC 8536 / RFC 9636 §3.2: the designation octet sequence must end with NUL.
+    tz_fail_if(bytes[chars_end - 1u64] != 0u8, .UnterminatedAbbrev, chars_end - 1u64)?
+
+    // Since every `desigidx` is a single byte (`0..=255`), pre-locate the first NUL at or after
+    // byte 256 so finding NUL terminators and validating UTF-8 stay strictly O(bytes.len()) even
+    // when all 256 types share one long designation.
+    let prefix_lim: u64 = if h.charcnt < 256u64 { chars_end } else { b.chars_off + 256u64 }
+    let first_tail_nul: u64 = if prefix_lim < chars_end {
+        std.bytes.find_byte(bytes, prefix_lim, chars_end, 0u8)
+    } else {
+        chars_end
+    }
+
+    let types: Vec<LocalType> = Vec.with_capacity<LocalType>(h.typecnt)
+    let max_abs: i64 = 0i64
+    let has_crossing: bool = false
+    let min_crossing_start: u64 = 0u64
+
+    for i in 0u64..h.typecnt {
+        let rec: u64 = b.ttinfo_off + i * TTINFO_LEN
+        let utoff: i32 = std.bytes.load_i32_be(bytes, rec)
+        tz_fail_if(utoff == std.i32.MIN, .InvalidOffset, rec)?
+        let dst_b: u8 = bytes[rec + 4u64]
+        tz_fail_if(dst_b > 1u8, .InvalidIsDst, rec + 4u64)?
+        let is_dst: bool = dst_b == 1u8
+        let desig_idx: u64 = bytes[rec + 5u64].to_u64()
+        tz_fail_if(desig_idx >= h.charcnt, .InvalidDesigIndex, rec + 5u64)?
+        let abbrev_start: u64 = b.chars_off + desig_idx
+        let nul_pre: u64 = std.bytes.find_byte(bytes, abbrev_start, prefix_lim, 0u8)
+        let nul: u64 = if nul_pre < prefix_lim { nul_pre } else { first_tail_nul }
+        tz_fail_if(nul >= chars_end, .UnterminatedAbbrev, abbrev_start)?
+        let abbrev_len: u64 = nul - abbrev_start
+        if nul < prefix_lim {
+            try {
+                std.bytes.validate_utf8(bytes[abbrev_start..nul])?
+            } catch {
+                std.Malformed { .. } => fail TzError { kind: .InvalidAbbrev, offset: abbrev_start },
+            }
+        } else {
+            if !has_crossing || abbrev_start < min_crossing_start {
+                has_crossing = true
+                min_crossing_start = abbrev_start
+            }
+        }
+        let a: i64 = abs_i32_to_i64(utoff)
+        if a > max_abs {
+            max_abs = a
+        }
+        types.push(LocalType { offset_secs: utoff, is_dst, abbrev_start: desig_idx, abbrev_len })
+    }
+
+    if has_crossing {
+        try {
+            std.bytes.validate_utf8(bytes[min_crossing_start..first_tail_nul])?
+        } catch {
+            std.Malformed { .. } => fail TzError { kind: .InvalidAbbrev, offset: min_crossing_start },
+        }
+        for i in 0u64..h.typecnt {
+            let lt: LocalType = types[i]
+            let s: u64 = b.chars_off + lt.abbrev_start
+            if s + lt.abbrev_len == first_tail_nul && lt.abbrev_len > 0u64 {
+                tz_fail_if((bytes[s] & 0xc0u8) == 0x80u8, .InvalidAbbrev, s)?
+            }
+        }
+    }
+
+    for i in 0u64..h.isstdcnt {
+        tz_fail_if(bytes[b.isstd_off + i] > 1u8, .InvalidIndicator, b.isstd_off + i)?
+    }
+    for i in 0u64..h.isutcnt {
+        let ut_b: u8 = bytes[b.isut_off + i]
+        tz_fail_if(ut_b > 1u8, .InvalidIndicator, b.isut_off + i)?
+        // RFC 8536 / RFC 9636 §3.2: UT/local indicator 1 requires std/wall indicator 1.
+        tz_fail_if(ut_b == 1u8 && (h.isstdcnt == 0u64 || bytes[b.isstd_off + i] != 1u8), .InvalidIndicator, b.isut_off + i)?
+    }
+
+    if footer_rule is .Some(f) {
+        let pm: i64 = posix_max_abs_offset(f)
+        if pm > max_abs {
+            max_abs = pm
+        }
+    }
+
+    let abbrev_w = std.bytes.Writer.with_capacity(h.charcnt)
+    abbrev_w.push_bytes(bytes[b.chars_off..chars_end])
+    let abbrevs: Vec<u8> = abbrev_w.into_vec()
+
+    let tz = TimeZone {
+        version_num: .Some(h.version),
+        transitions,
+        transition_types,
+        types,
+        abbrevs,
+        footer_rule: move footer_rule,
+        max_abs_offset: max_abs,
+    }
+
+    // RFC 8536 / RFC 9636 §3.3: a non-empty footer must match the final explicit transition.
+    if h.timecnt > 0u64 {
+        if tz.footer_rule is .Some(f) {
+            let last_idx: u64 = h.timecnt - 1u64
+            let last_t: i64 = tz.transitions[last_idx]
+            let last_info: ZoneInfo = zone_info_at(tz, tz.transition_types[last_idx].to_u64())
+            let footer_info: ZoneInfo = posix_offset_at(f, last_t)
+            tz_fail_if(footer_info != last_info, .InvalidFooter, b.end_off)?
+        }
+    }
+
+    tz
+}
+
+priv fn parse_footer(bytes: [u8], off: u64) -> Option<PosixTz> fails { TzError } {
+    tz_fail_if(bytes.len() - off < 2u64, .InvalidFooter, off)?
+    tz_fail_if(bytes[off] != '\n', .InvalidFooter, off)?
+    tz_fail_if(bytes[bytes.len() - 1u64] != '\n', .InvalidFooter, bytes.len() - 1u64)?
+    let inner_start: u64 = off + 1u64
+    let inner_end: u64 = bytes.len() - 1u64
+    if inner_start == inner_end {
+        return .None
+    }
+    for i in inner_start..inner_end {
+        let c: u8 = bytes[i]
+        tz_fail_if(c == '\n' || c == 0u8 || c >= 0x80u8, .InvalidFooter, i)?
+    }
+    .Some(parse_posix_tz(bytes[inner_start..inner_end], inner_start)?)
+}
+
+priv fn zone_info_at(tz: TimeZone, idx: u64) -> ZoneInfo {
+    let lt: LocalType = tz.types[idx]
+    // Validated as UTF-8 when parsed (or copied from a valid `str` in `TimeZone.fixed`).
+    let slice: [u8] = tz.abbrevs.view_of()[lt.abbrev_start..lt.abbrev_start + lt.abbrev_len]
+    let abbrev: str = std.text.from_utf8_lossy(slice)
+    ZoneInfo { offset_secs: lt.offset_secs, is_dst: lt.is_dst, abbrev }
+}
+
+@derive(Copy)
+priv enum ZoneSlot {
+    Explicit(u64)
+    FooterStd
+    FooterDst
+}
+
+@derive(Copy)
+priv struct ZoneRef {
+    priv offset_secs: i32
+    priv slot: ZoneSlot
+}
+
+@derive(Copy)
+priv struct GapRef {
+    priv before: ZoneRef
+    priv after: ZoneRef
+    priv gap_secs: i64
+}
+
+priv fn explicit_interval_ref(tz: TimeZone, k: u64) -> ZoneRef {
+    let idx: u64 = if k == 0u64 { 0u64 } else { tz.transition_types[k - 1u64].to_u64() }
+    ZoneRef { offset_secs: tz.types[idx].offset_secs, slot: .Explicit(idx) }
+}
+
+priv fn materialize_zone(tz: TimeZone, r: ZoneRef) -> ZoneInfo {
+    match r.slot {
+        .Explicit(idx) => zone_info_at(tz, idx),
+        .FooterStd => match tz.footer_rule {
+            .Some(f) => f.std_info.clone(),
+            .None => zone_info_at(tz, 0u64),
+        }
+        .FooterDst => match tz.footer_rule {
+            .Some(f) => posix_dst_info(f),
+            .None => zone_info_at(tz, 0u64),
+        }
+    }
+}
+
+/// Returns the index `k` in `0..=n` of the explicit-table interval containing `t`.
+priv fn first_interval_covering(transitions: Vec<i64>, n: u64, t: i64) -> u64 {
+    if n == 0u64 || t < transitions[0u64] {
+        return 0u64
+    }
+    if t >= transitions[n - 1u64] {
+        return n
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if transitions[mid] <= t {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo + 1u64
+}
+
+/// Compares `t + offset` against `target` in exact mathematical integers (`-1`, `0`, `+1`).
+priv fn cmp_sum(t: i64, offset: i64, target: i64) -> i32 {
+    try {
+        let s: i64 = t.checked_add(offset)?
+        if s < target { -1 } else if s > target { 1 } else { 0 }
+    } catch {
+        std.Overflow { .. } => if offset > 0i64 { 1 } else { -1 },
+    }
+}
+
+priv fn interval_contains_local(
+    a_inf: bool,
+    a: i64,
+    b_inf: bool,
+    b: i64,
+    offset_secs: i32,
+    local_secs: i64,
+) -> bool {
+    let off: i64 = offset_secs.to_i64()
+    if !a_inf && cmp_sum(a, off, local_secs) > 0 {
+        return false
+    }
+    if !b_inf && cmp_sum(b, off, local_secs) <= 0 {
+        return false
+    }
+    true
+}
+
+priv fn in_gap(local_secs: i64, transition: i64, before_off: i32, after_off: i32) -> bool {
+    if after_off <= before_off {
+        return false
+    }
+    cmp_sum(transition, before_off.to_i64(), local_secs) <= 0
+        && cmp_sum(transition, after_off.to_i64(), local_secs) > 0
+}
+
+priv fn record_match(mut first: Option<ZoneRef>, mut last: Option<ZoneRef>, z: ZoneRef) {
+    if first is .None {
+        first = .Some(z)
+    } else {
+        last = .Some(z)
+    }
+}

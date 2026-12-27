@@ -1,0 +1,120 @@
+/// Hermetic filesystem loader tests backed by `std.sys.MemFs`.
+namespace time
+
+priv fn minimal_utc_v2() -> Vec<u8> {
+    build_footer_only('2', "EST5EDT,M3.2.0,M11.1.0")
+}
+
+priv fn load_tz_err_full(dir: str, name: str) -> Option<TzError> needs { std.sys.Fs } {
+    try {
+        let _ = load_from_dir(dir, name)?
+        .None
+    } catch {
+        TzError { kind, offset } => .Some(TzError { kind, offset }),
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn load_tz_err(dir: str, name: str) -> Option<TzErrorKind> needs { std.sys.Fs } {
+    match load_tz_err_full(dir, name) {
+        .Some(err) => .Some(err.kind),
+        .None => .None,
+    }
+}
+
+priv fn load_io_err(dir: str, name: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = load_from_dir(dir, name)?
+        .None
+    } catch {
+        TzError { .. } => .None,
+        std.sys.IoError { kind, .. } => .Some(kind),
+    }
+}
+
+test "is_valid_zone_name rejects traversal, empty segments, slashes, NUL, and non-ASCII" {
+    assert is_valid_zone_name("UTC")
+    assert is_valid_zone_name("America/New_York")
+    assert is_valid_zone_name("America/Argentina/Buenos_Aires")
+    assert is_valid_zone_name("Etc/GMT+5")
+    assert is_valid_zone_name("Etc/GMT-12")
+    assert is_valid_zone_name("A.B/C..D")
+
+    assert !is_valid_zone_name("")
+    assert !is_valid_zone_name("/")
+    assert !is_valid_zone_name("/etc/passwd")
+    assert !is_valid_zone_name("America/")
+    assert !is_valid_zone_name("a//b")
+    assert !is_valid_zone_name(".")
+    assert !is_valid_zone_name("..")
+    assert !is_valid_zone_name("../etc/passwd")
+    assert !is_valid_zone_name("America/../UTC")
+    assert !is_valid_zone_name("America/./UTC")
+    assert !is_valid_zone_name("a\\b")
+    assert !is_valid_zone_name("C:UTC")
+    assert !is_valid_zone_name(std.bytes.to_str([97u8, 0u8, 98u8])?)
+    assert !is_valid_zone_name("a\nb")
+    assert !is_valid_zone_name(std.bytes.to_str([97u8, 127u8, 98u8])?)
+    assert !is_valid_zone_name("café")
+
+    let too_long: str = ""
+    for _ in 0u64..256u64 {
+        too_long.push("a")
+    }
+    assert !is_valid_zone_name(too_long)
+}
+
+test "load_from_dir reads valid files, rejects traversal, missing files, directories, and oversized files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/zi/America")?
+        std.sys.Fs.write("/zi/America/New_York", minimal_utc_v2())?
+        std.sys.write_text("/zi/bad", "not a tzif")?
+
+        let tz = load_from_dir("/zi", "America/New_York")?
+        assert tz.version() == .Some(2u8)
+        assert tz.offset_at(utc_secs(2026, 7u8, 1u8, 0, 0, 0)).offset_secs == -14_400i32
+
+        // Traversal fails InvalidZoneName before touching Fs (even when target exists).
+        assert load_tz_err("/zi", "../zi/America/New_York") == .Some(.InvalidZoneName)
+        assert load_tz_err("/zi", "/zi/America/New_York") == .Some(.InvalidZoneName)
+        assert load_tz_err("/zi", "America/../America/New_York") == .Some(.InvalidZoneName)
+        assert load_tz_err("/zi", "") == .Some(.InvalidZoneName)
+        assert load_tz_err("/zi", "a//b") == .Some(.InvalidZoneName)
+        assert load_tz_err("/zi", "a\\b") == .Some(.InvalidZoneName)
+        assert load_tz_err("/zi", std.bytes.to_str([97u8, 0u8, 98u8])?) == .Some(.InvalidZoneName)
+
+        // InvalidZoneName reports the failing byte offset.
+        assert load_tz_err_full("/zi", "") == .Some(TzError { kind: .InvalidZoneName, offset: 0u64 })
+        assert load_tz_err_full("/zi", "/zi/America/New_York") == .Some(TzError { kind: .InvalidZoneName, offset: 0u64 })
+        assert load_tz_err_full("/zi", "../zi/America/New_York") == .Some(TzError { kind: .InvalidZoneName, offset: 0u64 })
+        assert load_tz_err_full("/zi", "America/../UTC") == .Some(TzError { kind: .InvalidZoneName, offset: 8u64 })
+        assert load_tz_err_full("/zi", "America/./UTC") == .Some(TzError { kind: .InvalidZoneName, offset: 8u64 })
+        assert load_tz_err_full("/zi", "America/") == .Some(TzError { kind: .InvalidZoneName, offset: 8u64 })
+        assert load_tz_err_full("/zi", "a//b") == .Some(TzError { kind: .InvalidZoneName, offset: 2u64 })
+        assert load_tz_err_full("/zi", "a\\b") == .Some(TzError { kind: .InvalidZoneName, offset: 1u64 })
+        assert load_tz_err_full("/zi", "C:UTC") == .Some(TzError { kind: .InvalidZoneName, offset: 1u64 })
+        assert load_tz_err_full("/zi", std.bytes.to_str([97u8, 0u8, 98u8])?) == .Some(TzError { kind: .InvalidZoneName, offset: 1u64 })
+        assert load_tz_err_full("/zi", "café") == .Some(TzError { kind: .InvalidZoneName, offset: 3u64 })
+        let too_long: str = ""
+        for _ in 0u64..256u64 {
+            too_long.push("a")
+        }
+        assert load_tz_err_full("/zi", too_long) == .Some(TzError { kind: .InvalidZoneName, offset: 255u64 })
+
+        // Malformed file reports TzError.
+        assert load_tz_err("/zi", "bad") == .Some(.Truncated)
+
+        // Missing file and directory report IoError.
+        assert load_io_err("/zi", "America/Missing") == .Some(.NotFound)
+        assert load_io_err("/zi", "America") == .Some(.IsDir)
+
+        // File exceeding MAX_TZIF_BYTES is rejected by read_regular_bounded_nofollow.
+        let big: Vec<u8> = Vec.with_capacity_u8(MAX_TZIF_BYTES + 1u64)
+        for _ in 0u64..(MAX_TZIF_BYTES + 1u64) {
+            big.push(0u8)
+        }
+        assert expect_err(big) == .Some(.TooLarge)
+        std.sys.Fs.write("/zi/huge", big)?
+        assert load_io_err("/zi", "huge") == .Some(.Invalid)
+    }
+}

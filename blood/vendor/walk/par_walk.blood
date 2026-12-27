@@ -1,0 +1,707 @@
+/// Parallel descriptor-relative directory work-stealing primitives (`StealShared`, `StealWorker`,
+/// `DirJob`) shared by `bdu` and `bfd`; `bgrep` reuses `compute_fd_plan`.
+///
+/// `pkg/walk`'s manifest declares one foreign symbol (`getattrlistbulk`); callers such as `bfd` and
+/// `blood-loc` wire `std.os.Libc` and `std.tasks.PoolTasks` explicitly at their entry.
+namespace walk
+
+/// Upper bound on concurrent filesystem traversal workers.
+pub const MAX_WORKERS: u64 = 32u64
+
+/// Adaptive worker count and per-worker pinned parent `DirFd` budget derived from `RLIMIT_NOFILE`.
+@derive(std.Eq, std.Show, Copy)
+pub struct FdPlan {
+    workers: u64,
+    pin_budget: u32,
+}
+
+/// Pure `RLIMIT_NOFILE` descriptor planner with explicit reserved FD budget (`requested == 0` uses
+/// `cpu_count`). CLI passes `reserve = 4` (`nofile=17` -> `workers <= 6`, `3 + 6 * 2 = 15 <= 17`);
+/// TUI passes `reserve = 7` to cover `terminal.Host`'s 2-FD `SIGWINCH` pipe + 1-FD `kqueue`/`epoll`
+/// (`nofile=17` -> `workers <= 5`, `6 + 5 * 2 = 16 <= 17`).
+pub fn compute_fd_plan_for_reserved(requested: u64, cpu_count: u64, nofile_soft: u64, reserve: u64) -> FdPlan {
+    let raw: u64 = if requested == 0u64 { cpu_count } else { requested }
+    let base_w: u64 = if raw < 1u64 { 1u64 } else if raw > MAX_WORKERS { MAX_WORKERS } else { raw }
+    let avail: u64 = if nofile_soft > reserve { nofile_soft - reserve } else { 2u64 }
+    let max_w: u64 = if avail >= 2u64 { avail / 2u64 } else { 1u64 }
+    let workers: u64 = if base_w < max_w { base_w } else { max_w }
+    let active_need: u64 = workers * 2u64 + 2u64
+    let raw_total: u64 = if avail > active_need { avail - active_need } else { 0u64 }
+    let cap_ceil: u64 = if workers * 4u64 > 40u64 { workers * 4u64 } else { 40u64 }
+    let inline_cap: u64 = if raw_total > cap_ceil { cap_ceil } else { raw_total }
+    FdPlan { workers, pin_budget: (inline_cap / workers).to_u32() }
+}
+
+/// Pure `RLIMIT_NOFILE` descriptor planner (`reserve = 4`, `requested == 0` uses `cpu_count`).
+/// Under `prlimit --nofile=17`, yields `workers <= 6` and `pin_budget == 0` (`3 + 6 * 2 = 15 <= 17`).
+pub fn compute_fd_plan_for(requested: u64, cpu_count: u64, nofile_soft: u64) -> FdPlan {
+    compute_fd_plan_for_reserved(requested, cpu_count, nofile_soft, 4u64)
+}
+
+/// Computes `FdPlan` with explicit `reserve` FDs from CPU affinity and `getrlimit(RLIMIT_NOFILE)`.
+pub fn compute_fd_plan_reserved(requested: u64, reserve: u64) -> FdPlan needs { std.os.Libc } {
+    compute_fd_plan_for_reserved(requested, std.os.cpu_count(), std.os.nofile_soft_limit(), reserve)
+}
+
+/// Computes `FdPlan` (`reserve = 4`) from the running process's CPU affinity and `getrlimit(RLIMIT_NOFILE)`.
+pub fn compute_fd_plan(requested: u64) -> FdPlan needs { std.os.Libc } {
+    compute_fd_plan_reserved(requested, 4u64)
+}
+
+/// Single-allocation directory traversal job: `path_cstr` holds `"<full_path>\0"`, with
+/// `path_cstr[leaf_off..full_len]` (NUL-terminated at `full_len`) giving the zero-copy `openat`
+/// leaf name and `path_cstr[rel_off..full_len]` giving the path relative to the scan root.
+/// `ancestors` rides along with the job, so the worker that ends up running it — the one that
+/// created it or one that stole it — sees the same root-to-parent identity chain.
+pub struct DirJob {
+    ticket: u32,
+    parent_ticket: u32,
+    entry_ord: u32,
+    depth: u32,
+    parent_pin: Option<std.os.DirPin>,
+    known_dev: u64,
+    pre_own_dsize: u64,
+    path_cstr: std.bytes.Bytes,
+    leaf_off: u32,
+    rel_off: u32,
+    need_own_stat: bool,
+    follow_self: bool,
+    /// Followed `(dev, ino)` identity when the pre-stat path skips `stat_open_dir` (deref guard).
+    known_ino: u64 = 0u64,
+    /// Root-to-parent `(dev, ino)` pairs, interleaved and cloned into every child job: a directory
+    /// depth is tiny (typically < 20), so carrying the chain costs a copy of a few words and lets
+    /// any worker reject an ancestor cycle even for a job it never walked.
+    ancestors: Vec<u64> = [],
+}
+
+/// Creates the root `DirJob` (`ticket == 0, depth == 0`) with a single NUL-terminated `path_cstr`.
+pub fn DirJob.root(open_path: str, known_dev: u64, pre_own_dsize: u64, follow_self: bool) -> DirJob {
+    let pc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(open_path.len + 1u64)
+    pc.push_str(open_path)
+    pc.push_byte(0u8)
+    let end: u32 = open_path.len.to_u32()
+    DirJob {
+        ticket: 0u32, parent_ticket: 0u32, entry_ord: 0u32, depth: 0u32,
+        parent_pin: .None, known_dev, pre_own_dsize,
+        path_cstr: pc, leaf_off: end, rel_off: end,
+        need_own_stat: false, follow_self,
+    }
+}
+
+/// Byte length of `j.path_cstr` excluding its trailing NUL terminator.
+@inline
+pub fn DirJob.full_len(j: DirJob) -> u64 {
+    if j.path_cstr.len() > 0u64 { j.path_cstr.len() - 1u64 } else { 0u64 }
+}
+
+/// Byte length of `j`'s leaf name (`path_cstr[leaf_off..full_len]`).
+@inline
+pub fn DirJob.leaf_len(j: DirJob) -> u64 {
+    let end: u64 = j.full_len()
+    let lo: u64 = j.leaf_off.to_u64()
+    if end > lo { end - lo } else { 0u64 }
+}
+
+/// Creates a child `DirJob` under `parent` with ONE `Bytes` allocation for `"<parent><sep><raw_leaf>\0"`
+/// under `flavor` (`'/'` on POSIX; `'\\'` on Windows, skipping the separator after bare drive-relative `C:`).
+pub fn DirJob.child_in(
+    flavor: std.path.PathFlavor,
+    parent: DirJob, ticket: u32, entry_ord: u32, raw_leaf: [u8],
+    known_dev: u64, pre_own_dsize: u64, need_own_stat: bool,
+) -> DirJob {
+    let plen: u64 = parent.full_len()
+    let need_sep: bool = if plen == 0u64 {
+        false
+    } else if (flavor is std.path.PathFlavor.Windows) && plen == 2u64 && parent.path_cstr.byte(1u64) == ':' {
+        false
+    } else {
+        !std.path.is_sep_in(flavor, parent.path_cstr.byte(plen - 1u64))
+    }
+    let sep: u8 = match flavor { std.path.PathFlavor.Windows => '\\', std.path.PathFlavor.Posix => '/' }
+    let cap: u64 = plen + (if need_sep { 1u64 } else { 0u64 }) + raw_leaf.len + 1u64
+    let pc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    if plen > 0u64 {
+        pc.push_bytes(parent.path_cstr.view_range(0u64, plen))
+    }
+    if need_sep { pc.push_byte(sep) }
+    let child_leaf_off: u32 = pc.len().to_u32()
+    pc.push_bytes(raw_leaf)
+    pc.push_byte(0u8)
+    let child_rel_off: u32 = if parent.depth == 0u32 { child_leaf_off } else { parent.rel_off }
+    DirJob {
+        ticket, parent_ticket: parent.ticket, entry_ord, depth: parent.depth + 1u32,
+        parent_pin: .None, known_dev, pre_own_dsize,
+        path_cstr: pc, leaf_off: child_leaf_off, rel_off: child_rel_off,
+        need_own_stat, follow_self: false, ancestors: parent.ancestors.clone(),
+    }
+}
+
+/// Creates a child `DirJob` under `parent` with ONE `Bytes` allocation using the host OS's path flavor.
+pub fn DirJob.child(
+    parent: DirJob, ticket: u32, entry_ord: u32, raw_leaf: [u8],
+    known_dev: u64, pre_own_dsize: u64, need_own_stat: bool,
+) -> DirJob {
+    DirJob.child_in(std.path.host_flavor(), parent, ticket, entry_ord, raw_leaf, known_dev, pre_own_dsize, need_own_stat)
+}
+
+/// Appends `(dev, ino)` — the parent directory's own identity — to a child job's ancestor chain,
+/// so the child's cycle guard covers the whole root-to-parent lineage.
+pub fn DirJob.push_ancestor(mut j: DirJob, dev: u64, ino: u64) {
+    j.ancestors.push(dev)
+    j.ancestors.push(ino)
+}
+
+/// Whether `(dev, ino)` appears on `j`'s root-to-parent chain: a bind mount of any ancestor
+/// inside the tree repeats one of these pairs and is skipped instead of walked twice.
+pub fn DirJob.ancestor_has(j: DirJob, dev: u64, ino: u64) -> bool {
+    let n: u64 = j.ancestors.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if j.ancestors[i] == dev && j.ancestors[i + 1u64] == ino { return true }
+        i += 2u64
+    }
+    false
+}
+
+/// A `DirJob` paired with an optional unpinned parent `DirFd` so relative `openat` runs strictly
+/// after sibling publication and active-path recording.
+pub struct ActiveDirJob {
+    job: DirJob,
+    parent_dir: Option<std.os.DirFd>,
+}
+
+/// Immutable per-wave configuration carried inside the `StealShared` tuple handle.
+@derive(Copy)
+pub struct StealConfig {
+    workers: u64,
+    deadline_ns: u64,
+}
+
+/// Shared work-stealing coordinator operations over the `Shareable` tuple handle
+/// `(Channel<DirJob>, Atomic<u64>, Atomic<u32>, Atomic<u32>, StealConfig)`.
+@derive(Copy)
+pub struct StealShared {}
+
+/// Initializes shared work-stealing state seeded with `seeds`.
+pub fn StealShared.new(
+    mut seeds: Vec<DirJob>, initial_next_ticket: u32,
+    workers: u64, deadline_ns: u64,
+) -> (std.sync.Channel<DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, StealConfig) {
+    let seed_count: u64 = seeds.len()
+    let work_ch: std.sync.Channel<DirJob> = std.sync.Channel.unbounded<DirJob>()
+    while seeds.len() > 0u64 {
+        let j: DirJob = try { seeds.pop()? } catch { NotFound {} => break }
+        let _ = work_ch.send(move j)
+    }
+    (
+        work_ch,
+        std.sync.Atomic.new<u64>(seed_count),
+        std.sync.Atomic.new<u32>(0u32),
+        std.sync.Atomic.new<u32>(initial_next_ticket),
+        StealConfig { workers, deadline_ns },
+    )
+}
+
+/// Atomically reserves `count` contiguous directory ticket IDs, returning the base ticket ID.
+@inline
+pub fn StealShared.alloc_tickets(
+    sh: (std.sync.Channel<DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, StealConfig),
+    count: u32,
+) -> u32 {
+    sh.3.fetch_add(count, std.sync.Ordering.Relaxed)
+}
+
+/// Consumes `sh` after workers join, returning `(final_next_ticket, unconsumed_channel_jobs)`.
+pub fn StealShared.finish(
+    move sh: (std.sync.Channel<DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, StealConfig),
+) -> (u32, Vec<DirJob>) {
+    let (work_ch, outstanding, idle_workers, next_ticket, _cfg) = move sh
+    let final_tk: u32 = std.sync.Atomic.into_inner<u32>(move next_ticket)
+    let _ = std.sync.Atomic.into_inner<u64>(move outstanding)
+    let _ = std.sync.Atomic.into_inner<u32>(move idle_workers)
+    let rem: Vec<DirJob> = std.sync.Channel.into_vec<DirJob>(move work_ch)
+    (final_tk, rem)
+}
+
+/// Per-worker LIFO / shallow-half donor handle owning a linear `DirPinPool` and lock-free worker
+/// queues (structurally linear via `pins`, zero mutex overhead on worker-private stack operations).
+pub struct StealWorker {
+    pins: std.os.DirPinPool,
+    priv pin_budget: u32,
+    priv local_stack: Vec<DirJob>,
+    priv leftover: Vec<DirJob>,
+    priv keep_scratch: Vec<DirJob>,
+}
+
+/// Creates a `StealWorker` with `pin_budget` parent descriptor slots.
+pub fn StealWorker.new(pin_budget: u32) -> StealWorker {
+    StealWorker {
+        pins: std.os.DirPinPool.new(pin_budget),
+        pin_budget,
+        local_stack: [],
+        leftover: [],
+        keep_scratch: [],
+    }
+}
+
+/// Releases any `parent_pin` attached to `job` against `pins`.
+pub fn detach_job_pin(mut job: DirJob, pins: std.os.DirPinPool) needs { std.os.Libc } {
+    if job.parent_pin is .Some(pin) {
+        pins.release(pin)
+        job.parent_pin = .None
+    }
+}
+
+priv fn unwrap_job_send_err(move e: std.sync.SendError<DirJob>) -> DirJob {
+    match e { std.sync.SendError.Closed { item } => item, std.sync.SendError.Full { item } => item }
+}
+
+priv fn send_job_or_leftover(
+    sh: (std.sync.Channel<DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, StealConfig),
+    pins: std.os.DirPinPool, move job_in: DirJob, mut leftover: Vec<DirJob>,
+) needs { std.os.Libc } {
+    let dj: DirJob = move job_in
+    detach_job_pin(mut dj, pins)
+    if sh.0.send(move dj) is .Err(e) {
+        dj = unwrap_job_send_err(move e)
+        detach_job_pin(mut dj, pins)
+        leftover.push(dj)
+        let _ = sh.1.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+    }
+}
+
+priv fn donate_half_from_worker(
+    sh: (std.sync.Channel<DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, StealConfig),
+    mut w: StealWorker,
+) needs { std.os.Libc } {
+    let n: u64 = w.local_stack.len()
+    if sh.4.workers <= 1u64 || n == 0u64 { return }
+    if sh.2.load(std.sync.Ordering.Relaxed) == 0u32 { return }
+    let give: u64 = (n + 1u64) / 2u64
+    let keep_n: u64 = n - give
+    w.keep_scratch.reserve(keep_n)
+    for _i in 0..keep_n {
+        let kj: DirJob = try { w.local_stack.pop()? } catch { NotFound {} => break }
+        w.keep_scratch.push(kj)
+    }
+    while w.local_stack.len() > 0u64 {
+        let dj: DirJob = try { w.local_stack.pop()? } catch { NotFound {} => break }
+        send_job_or_leftover(sh, w.pins, move dj, mut w.leftover)
+    }
+    while w.keep_scratch.len() > 0u64 {
+        let kj: DirJob = try { w.keep_scratch.pop()? } catch { NotFound {} => break }
+        w.local_stack.push(kj)
+    }
+}
+
+/// Fetches the next `ActiveDirJob`, honoring `sh.4.deadline_ns`, donating the shallow bottom half
+/// of `w.local_stack` when sibling workers are idle, and calling `before_wait` once before blocking
+/// on `sh.0.recv()`.
+pub fn StealWorker.next_job(
+    mut w: StealWorker,
+    sh: (std.sync.Channel<DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, StealConfig),
+    move cur_active: Option<ActiveDirJob>,
+    before_wait: || -> (),
+) -> Option<ActiveDirJob> needs { std.os.Libc } {
+    if sh.4.deadline_ns != 0u64 && std.perf.now_ns() >= sh.4.deadline_ns {
+        match move cur_active {
+            .Some(aj) => {
+                let ActiveDirJob { job, parent_dir } = move aj
+                match move parent_dir {
+                    .Some(d) => std.os.DirFd.close_quiet(move d),
+                    .None => (),
+                }
+                detach_job_pin(mut job, w.pins)
+                w.leftover.push(job)
+                let _ = sh.1.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+            }
+            .None => (),
+        }
+        while w.local_stack.len() > 0u64 {
+            let lj: DirJob = try { w.local_stack.pop()? } catch { NotFound {} => break }
+            detach_job_pin(mut lj, w.pins)
+            w.leftover.push(lj)
+            let _ = sh.1.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+        }
+        sh.0.close()
+        return .None
+    }
+
+    donate_half_from_worker(sh, mut w)
+
+    match move cur_active {
+        .Some(aj) => return .Some(aj),
+        .None => (),
+    }
+
+    if w.local_stack.len() > 0u64 {
+        let local_pop: Option<DirJob> = try { .Some(w.local_stack.pop()?) } catch { NotFound {} => .None }
+        if local_pop is .Some(lj) {
+            return .Some(ActiveDirJob { job: lj, parent_dir: .None })
+        }
+    }
+
+    before_wait()
+    if sh.4.workers > 1u64 { let _ = sh.2.fetch_add(1u32, std.sync.Ordering.AcqRel) }
+    let recv_res: Option<DirJob> = try { .Some(sh.0.recv()?) } catch { std.sync.ChannelClosed {} => .None }
+    if sh.4.workers > 1u64 { let _ = sh.2.fetch_sub(1u32, std.sync.Ordering.AcqRel) }
+    match recv_res {
+        .Some(j) => .Some(ActiveDirJob { job: j, parent_dir: .None }),
+        .None => .None,
+    }
+}
+
+/// Marks one failed-open directory job completed; returns `true` when all outstanding work is done.
+pub fn StealWorker.finish_failed_dir(sh: (std.sync.Channel<DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, StealConfig)) -> bool {
+    if sh.1.fetch_sub(1u64, std.sync.Ordering.AcqRel) == 1u64 {
+        sh.0.close()
+        true
+    } else {
+        false
+    }
+}
+
+/// Dispatches `child_jobs` discovered under open `dir` WITHOUT calling `openat` on the
+/// continuation child: sibling `DirJob`s are published or queued first, and `dir` is handed
+/// forward via `ActiveDirJob.parent_dir` (or pinned in `w.pins` when spare budget exists) so
+/// `self_job` always opens via `openat` and a worker stalling in `openat` never strands siblings.
+pub fn StealWorker.dispatch_children(
+    mut w: StealWorker,
+    sh: (std.sync.Channel<DirJob>, std.sync.Atomic<u64>, std.sync.Atomic<u32>, std.sync.Atomic<u32>, StealConfig),
+    parent_depth: u32,
+    move dir: std.os.DirFd,
+    mut child_jobs: Vec<DirJob>,
+) -> (bool, Option<ActiveDirJob>) needs { std.os.Libc } {
+    let m: u64 = child_jobs.len()
+    if m == 0u64 {
+        std.os.DirFd.close_quiet(move dir)
+        return (StealWorker.finish_failed_dir(sh), .None)
+    }
+    if m == 1u64 {
+        let only: DirJob = try { child_jobs.pop()? } catch {
+            NotFound {} => {
+                std.os.DirFd.close_quiet(move dir)
+                return (StealWorker.finish_failed_dir(sh), .None)
+            },
+        }
+        return (false, .Some(ActiveDirJob { job: only, parent_dir: .Some(dir) }))
+    }
+
+    let _ = sh.1.fetch_add(m - 1u64, std.sync.Ordering.AcqRel)
+    let self_job: DirJob = try { child_jobs.pop()? } catch {
+        NotFound {} => {
+            std.os.DirFd.close_quiet(move dir)
+            return (false, .None)
+        },
+    }
+
+    if sh.4.workers > 1u64 {
+        if parent_depth == 0u32 || (parent_depth == 1u32 && w.local_stack.len() == 0u64) {
+            while child_jobs.len() > 0u64 {
+                let cj: DirJob = try { child_jobs.pop()? } catch { NotFound {} => break }
+                send_job_or_leftover(sh, w.pins, move cj, mut w.leftover)
+            }
+            return (false, .Some(ActiveDirJob { job: self_job, parent_dir: .Some(dir) }))
+        }
+        if w.local_stack.len() == 0u64 && sh.2.load(std.sync.Ordering.Relaxed) > 0u32 {
+            let give: u64 = (child_jobs.len() + 1u64) / 2u64
+            for _i in 0..give {
+                let cj: DirJob = try { child_jobs.pop()? } catch { NotFound {} => break }
+                send_job_or_leftover(sh, w.pins, move cj, mut w.leftover)
+            }
+            if child_jobs.len() == 0u64 {
+                return (false, .Some(ActiveDirJob { job: self_job, parent_dir: .Some(dir) }))
+            }
+        }
+    }
+
+    if w.pin_budget > 0u32 && w.pins.pinned_count() < w.pin_budget {
+        let need_refs: u32 = child_jobs.len().to_u32() + 1u32
+        let pin_opt: Option<std.os.DirPin> = w.pins.pin_or_close(move dir, need_refs)
+        if pin_opt is .Some(pin) {
+            for i in 0..child_jobs.len() { child_jobs[i].parent_pin = .Some(pin) }
+            self_job.parent_pin = .Some(pin)
+        }
+        w.local_stack.reserve(child_jobs.len())
+        while child_jobs.len() > 0u64 {
+            let cj: DirJob = try { child_jobs.pop()? } catch { NotFound {} => break }
+            w.local_stack.push(cj)
+        }
+        return (false, .Some(ActiveDirJob { job: self_job, parent_dir: .None }))
+    }
+
+    w.local_stack.reserve(child_jobs.len())
+    while child_jobs.len() > 0u64 {
+        let cj: DirJob = try { child_jobs.pop()? } catch { NotFound {} => break }
+        w.local_stack.push(cj)
+    }
+    (false, .Some(ActiveDirJob { job: self_job, parent_dir: .Some(dir) }))
+}
+
+/// Closes any leftover `cur_active` and `w.pins`, returning unscheduled `leftover` jobs.
+pub fn StealWorker.close(
+    move w: StealWorker, move cur_active: Option<ActiveDirJob>,
+) -> Vec<DirJob> needs { std.os.Libc } {
+    let StealWorker { pins, pin_budget: _, local_stack: ls0, leftover: lo0, keep_scratch } = move w
+    let _ = keep_scratch
+    let local_stack: Vec<DirJob> = move ls0
+    let leftover: Vec<DirJob> = move lo0
+    match move cur_active {
+        .Some(oa) => {
+            let ActiveDirJob { job: oj, parent_dir: op } = move oa
+            match move op {
+                .Some(od) => std.os.DirFd.close_quiet(move od),
+                .None => (),
+            }
+            detach_job_pin(mut oj, pins)
+            leftover.push(oj)
+        }
+        .None => (),
+    }
+    while local_stack.len() > 0u64 {
+        let lj: DirJob = try { local_stack.pop()? } catch { NotFound {} => break }
+        detach_job_pin(mut lj, pins)
+        leftover.push(lj)
+    }
+    for i in 0..leftover.len() {
+        if leftover[i].parent_pin is .Some(pin) {
+            pins.release(pin)
+            leftover[i].parent_pin = .None
+        }
+    }
+    std.os.DirPinPool.close(move pins)
+    leftover
+}
+
+/// Builds the immutable `RootIgnore` for `root_path` honoring `tool` and `iopts`.
+pub fn build_root_ignore_with_tool_options(
+    root_path: [u8], root_dir: std.os.DirFd, dots: DirMeta, policy: GitIgnorePolicy,
+    global_ignore: Option<str>, tool: ToolIgnore, iopts: IgnoreOptions, mut errors: Vec<str>,
+) -> RootIgnore needs { std.sys.Fs, std.os.Libc } {
+    let report_non_utf8: bool = iopts.report_non_utf8 || (tool is ToolIgnore.FdIgnore)
+    let root: Ignore = Ignore.empty()
+    let global: Ignore = Ignore.empty()
+    let global_loaded: bool = false
+    let in_repo: bool = false
+    let bad: Option<str> = .None
+    raw_load_root_ignores_into(
+        mut root, mut global, mut global_loaded, mut in_repo,
+        root_path, dots.local_git, policy, global_ignore, true, report_non_utf8, tool, iopts,
+        mut bad, mut errors,
+    )
+    load_open_dir_ignores_into(
+        mut root, root_dir, root_path, b"", dots, policy, in_repo, false, report_non_utf8, tool, iopts,
+        mut bad, mut errors,
+    )
+    RootIgnore {
+        root, global, custom: Ignore.empty(), in_repo,
+        custom_on: !iopts.no_ignore_files, custom_fold: iopts.ignore_file_case_insensitive,
+    }
+}
+
+/// Extends per-directory nested ignore state `dig` from open subdirectory `dir` honoring `tool`
+/// (`.rgignore` vs `.fdignore`) and `rg`'s default ignore sources; returns `true` iff `dig` changed.
+pub fn extend_dir_ignore_with_tool(
+    mut dig: DirIgnore, dir: std.os.DirFd, display_dir: [u8], dir_rel: [u8],
+    dots: DirMeta, policy: GitIgnorePolicy, tool: ToolIgnore, mut errors: Vec<str>,
+) -> bool needs { std.os.Libc } {
+    extend_dir_ignore_with_tool_options(mut dig, dir, display_dir, dir_rel, dots, policy, tool, IgnoreOptions.default(), mut errors)
+}
+
+/// Extends `dig` from open subdirectory `dir` honoring `tool` and `iopts`; returns `true` iff
+/// `dig` changed.
+pub fn extend_dir_ignore_with_tool_options(
+    mut dig: DirIgnore, dir: std.os.DirFd, display_dir: [u8], dir_rel: [u8],
+    dots: DirMeta, policy: GitIgnorePolicy, tool: ToolIgnore, iopts: IgnoreOptions, mut errors: Vec<str>,
+) -> bool needs { std.os.Libc } {
+    let dot_on: bool = !iopts.no_ignore_dot
+    let has_tool: bool = dot_on && match tool {
+        ToolIgnore.Rgignore => dots.has_rgignore,
+        ToolIgnore.FdIgnore => dots.has_fdignore,
+    }
+    if (dots.local_git is .None) && !dots.has_gitignore && !(dot_on && dots.has_ignore) && !has_tool {
+        return false
+    }
+    let prev_repo: bool = dig.in_repo
+    let prev_hide: bool = dig.hide_root_git
+    let enter_nested_git: bool = (dots.local_git is .Some(_)) && !(policy is GitIgnorePolicy.Never)
+    if enter_nested_git {
+        dig.in_repo = true
+        dig.hide_root_git = true
+    }
+    let want_gi: bool = dots.has_gitignore
+        && !(policy is GitIgnorePolicy.Never)
+        && (dig.in_repo || (policy is GitIgnorePolicy.Always))
+    if !enter_nested_git && !want_gi && !(dot_on && dots.has_ignore) && !has_tool {
+        return dig.in_repo != prev_repo || dig.hide_root_git != prev_hide
+    }
+    let report_non_utf8: bool = iopts.report_non_utf8 || (tool is ToolIgnore.FdIgnore)
+    let bad: Option<str> = .None
+    if dig.ig_slot.len() > 0u64 {
+        let prev_rules: u64 = dig.ig_slot[0u64].rules.len()
+        let prev_raw: u64 = dig.ig_slot[0u64].raw_rules.len()
+        let prev_floor: u64 = dig.ig_slot[0u64].peek_repo()
+        if enter_nested_git { let _ = dig.ig_slot[0u64].enter_repo() }
+        load_open_dir_ignores_into(
+            mut dig.ig_slot[0u64], dir, display_dir, dir_rel, dots,
+            policy, dig.in_repo, enter_nested_git, report_non_utf8, tool, iopts,
+            mut bad, mut errors,
+        )
+        return dig.ig_slot[0u64].rules.len() != prev_rules
+            || dig.ig_slot[0u64].raw_rules.len() != prev_raw
+            || dig.ig_slot[0u64].peek_repo() != prev_floor
+            || dig.in_repo != prev_repo
+            || dig.hide_root_git != prev_hide
+    }
+    let sub: Ignore = Ignore.empty()
+    sub.set_fold(if iopts.ignore_file_case_insensitive { CaseMode.Insensitive } else { CaseMode.Sensitive })
+    if enter_nested_git { let _ = sub.enter_repo() }
+    load_open_dir_ignores_into(
+        mut sub, dir, display_dir, dir_rel, dots,
+        policy, dig.in_repo, enter_nested_git, report_non_utf8, tool, iopts,
+        mut bad, mut errors,
+    )
+    let has_new: bool = sub.has_any_rules()
+    if has_new { dig.ig_slot.push(move sub) }
+    has_new || dig.in_repo != prev_repo || dig.hide_root_git != prev_hide
+}
+
+/// Refcounted per-directory ignore snapshots shared by queued parallel walk jobs: one `DirIgnore`
+/// per unique inherited state instead of a deep clone per pending child. A kernel-scale tree stacks
+/// gitignore rules down thousands of directories, so an accumulated copy in every queued job cost
+/// several MiB of duplicated rule bytes; a job carries an 8-byte snapshot id and a worker clones the
+/// state only when it opens that directory.
+///
+/// An id is the raw word of a [[std.SlotMap.Key]], which is never `0`, so `0` can mean "no rules".
+/// Freeing a snapshot ends its id for good: a stale handle from a finished job can never decrement
+/// or read the unrelated snapshot that later reused its slot.
+pub struct DigBank { priv snaps: std.SlotMap<DigSnapshot> }
+
+/// One ignore state and how many queued jobs hold it, at least one while it is stored.
+priv struct DigSnapshot { priv dig: DirIgnore, priv refs: u64 }
+
+pub fn DigBank.new() -> DigBank { DigBank { snaps: std.SlotMap.new() } }
+
+/// The key and current position of the snapshot `dig_id` names, or `None` for the zero handle, a
+/// malformed one, and one whose snapshot was already freed.
+@inline
+priv fn DigBank.find(bank: DigBank, dig_id: u64) -> Option<(std.SlotMap.Key<DigSnapshot>, u64)> {
+    let key = std.SlotMap.Key.from_raw<DigSnapshot>(dig_id)?
+    .Some((key, bank.snaps.index_of(key)?))
+}
+
+/// A copy of `dig_id`'s rules for a worker about to open that directory, or a rule-less state when
+/// the handle is zero, malformed or already freed.
+pub fn DigBank.snapshot(bank: DigBank, dig_id: u64) -> DirIgnore {
+    let .Some((_, at)) = bank.find(dig_id) else { return DirIgnore.root(false) }
+    bank.snaps.values_view()[at].dig.clone_state()
+}
+
+/// Snapshots still owned by a live job (`0` means every snapshot was released).
+pub fn DigBank.live_slots(bank: DigBank) -> u64 { bank.snaps.len() }
+
+/// One fewer holder of `dig_id`; the last holder frees the rules. A zero, malformed or stale handle
+/// and a second release of the last reference are all ignored, so no handle can double-free or
+/// decrement the snapshot that reused its slot.
+pub fn bank_dec_one(mut bank: DigBank, dig_id: u64) {
+    let .Some((key, at)) = bank.find(dig_id) else { return }
+    let snaps = bank.snaps.values_mut()
+    if snaps[at].refs > 1 { snaps[at].refs -= 1 } else { let _ = bank.snaps.remove(key) }
+}
+
+/// One fewer queued job holds `dig_id`, under the bank's own lock.
+pub fn release_dig(dig_mx: std.sync.Mutex<DigBank>, dig_id: u64) {
+    if dig_id == 0u64 { return }
+    dig_mx.with(|mut bank: DigBank| {
+        bank_dec_one(mut bank, dig_id)
+    })
+}
+
+/// `extra_refs` more queued jobs hold `dig_id`; a stale or freed handle is left alone rather than
+/// resurrected.
+pub fn retain_dig(dig_mx: std.sync.Mutex<DigBank>, dig_id: u64, extra_refs: u64) {
+    if dig_id == 0u64 || extra_refs == 0u64 { return }
+    dig_mx.with(|mut bank: DigBank| {
+        if bank.find(dig_id) is .Some((_, at)) {
+            let snaps = bank.snaps.values_mut()
+            snaps[at].refs += extra_refs
+        }
+    })
+}
+
+/// A copy of `dig_id`'s rules for the worker about to open that directory, releasing the job's
+/// own reference in the same step, so one call both reads and gives back the handle.
+pub fn DigBank.take(mut bank: DigBank, dig_id: u64) -> DirIgnore {
+    let .Some((key, at)) = bank.find(dig_id) else { return DirIgnore.root(false) }
+    let snaps = bank.snaps.values_mut()
+    if snaps[at].refs > 1 {
+        snaps[at].refs -= 1
+        return snaps[at].dig.clone_state()
+    }
+    match bank.snaps.remove(key) {
+        .Some(last) => last.dig
+        .None => DirIgnore.root(false)
+    }
+}
+
+/// One fewer holder of `dig_id` under the caller's own bank handle.
+pub fn DigBank.release(mut bank: DigBank, dig_id: u64) {
+    bank_dec_one(mut bank, dig_id)
+}
+
+/// Stores `dig` as a snapshot owned by `init_refs` jobs (no handle to release first) and answers
+/// its id.
+pub fn DigBank.publish(mut bank: DigBank, move dig: DirIgnore, init_refs: u64) -> u64 {
+    bank_publish(mut bank, move dig, init_refs, 0u64)
+}
+
+/// Publishes `dig` as a snapshot owned by `init_refs` jobs and releases `old_dig_id` in the same
+/// locked step (its slot may be the one this publish recycles).
+///
+/// `init_refs == 0` means no queued job will hold the result: `dig` is dropped, `old_dig_id` is
+/// still released, and the answer stays `0`. Without that guard a publish would park a slot whose
+/// refcount nobody can ever drop, since every entry point requires a nonzero refcount to free it,
+/// leaking that slot and its rules for the rest of the walk.
+pub fn publish_and_release_dig(
+    dig_mx: std.sync.Mutex<DigBank>,
+    move dig: DirIgnore,
+    init_refs: u64,
+    old_dig_id: u64,
+) -> u64 {
+    if init_refs == 0u64 {
+        release_dig(dig_mx, old_dig_id)
+        return 0u64
+    }
+    let slot: Option<DirIgnore> = .Some(move dig)
+    dig_mx.with(|mut bank: DigBank| -> u64 {
+        let d: DirIgnore = match std.mem.replace<Option<DirIgnore>>(mut slot, .None) {
+            .Some(v) => move v,
+            .None => DirIgnore.root(false),
+        }
+        bank_publish(mut bank, move d, init_refs, old_dig_id)
+    })
+}
+
+/// Publishes `dig` as a snapshot owned by `init_refs` jobs and releases `old_dig_id` in the same
+/// bank step (its slot may be the one this publish recycles). `init_refs == 0` drops `dig`, still
+/// releases `old_dig_id`, and answers `0`: a slot whose refcount nobody can drop would otherwise
+/// leak its rules for the rest of the walk.
+pub fn bank_publish(mut bank: DigBank, move dig: DirIgnore, init_refs: u64, old_dig_id: u64) -> u64 {
+    if old_dig_id != 0u64 {
+        bank_dec_one(mut bank, old_dig_id)
+    }
+    if init_refs == 0u64 { return 0u64 }
+    bank.snaps.insert(DigSnapshot { dig: move dig, refs: init_refs }).raw()
+}
+
+/// Publishes `dig` owned by `init_refs` queued unsorted jobs (`0` when nobody will hold it).
+pub fn publish_dig(dig_mx: std.sync.Mutex<DigBank>, move dig: DirIgnore, init_refs: u64) -> u64 {
+    publish_and_release_dig(dig_mx, move dig, init_refs, 0u64)
+}
+
+/// A copy of `dig_id`'s rules for the worker now opening that directory, spending the queued
+/// job's own reference in the same locked step (the job hands the handle over exactly once).
+pub fn resolve_dig(dig_mx: std.sync.Mutex<DigBank>, dig_id: u64) -> DirIgnore {
+    if dig_id == 0u64 { return DirIgnore.root(false) }
+    dig_mx.with(|mut bank: DigBank| -> DirIgnore { bank.take(dig_id) })
+}

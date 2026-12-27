@@ -1,0 +1,362 @@
+/// POSIX bracket classes, character-class matching, and path-segment/leaf helpers.
+namespace walk
+
+/// C-locale POSIX bracket-class bitmask table for ASCII bytes `0x00..=0x7f`.
+/// Bits 0..=13: alnum, alpha, ascii, blank, cntrl, digit, graph, lower, print, punct, space, upper, word, xdigit.
+priv const POSIX_LUT: [u16; 128] = [
+    0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x041cu16, 0x0414u16, 0x0414u16, 0x0414u16, 0x0414u16, 0x0014u16, 0x0014u16,
+    0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16, 0x0014u16,
+    0x050cu16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16,
+    0x3165u16, 0x3165u16, 0x3165u16, 0x3165u16, 0x3165u16, 0x3165u16, 0x3165u16, 0x3165u16, 0x3165u16, 0x3165u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16,
+    0x0344u16, 0x3947u16, 0x3947u16, 0x3947u16, 0x3947u16, 0x3947u16, 0x3947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16,
+    0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x1947u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x1344u16,
+    0x0344u16, 0x31c7u16, 0x31c7u16, 0x31c7u16, 0x31c7u16, 0x31c7u16, 0x31c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16,
+    0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x11c7u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0344u16, 0x0014u16,
+]
+
+/// Returns the `POSIX_LUT` bitmask for `name`, or `0` when unknown; under ASCII fold
+/// `[:lower:]` and `[:upper:]` widen to both bits (all other classes are ASCII-case-invariant).
+@inline
+priv fn posix_class_mask(name: [u8], case_mode: CaseMode) -> u16 {
+    let n: u64 = name.len
+    if n < 4u64 || n > 6u64 { return 0u16 }
+    let w: u32 = std.bytes.load_u32_le(name, 0u64)
+    let m: u16 = if n == 5u64 {
+        let c4: u8 = name[4u64]
+        if w == 0x756e6c61u32 && c4 == 'm' { 0x0001u16 }
+        else if w == 0x68706c61u32 && c4 == 'a' { 0x0002u16 }
+        else if w == 0x69637361u32 && c4 == 'i' { 0x0004u16 }
+        else if w == 0x6e616c62u32 && c4 == 'k' { 0x0008u16 }
+        else if w == 0x72746e63u32 && c4 == 'l' { 0x0010u16 }
+        else if w == 0x69676964u32 && c4 == 't' { 0x0020u16 }
+        else if w == 0x70617267u32 && c4 == 'h' { 0x0040u16 }
+        else if w == 0x65776f6cu32 && c4 == 'r' { 0x0080u16 }
+        else if w == 0x6e697270u32 && c4 == 't' { 0x0100u16 }
+        else if w == 0x636e7570u32 && c4 == 't' { 0x0200u16 }
+        else if w == 0x63617073u32 && c4 == 'e' { 0x0400u16 }
+        else if w == 0x65707075u32 && c4 == 'r' { 0x0800u16 }
+        else { 0u16 }
+    } else if n == 4u64 {
+        if w == 0x64726f77u32 { 0x1000u16 } else { 0u16 }
+    } else if w == 0x67696478u32 && name[4u64] == 'i' && name[5u64] == 't' {
+        0x2000u16
+    } else {
+        0u16
+    }
+    if (case_mode is CaseMode.Insensitive) && (m == 0x0080u16 || m == 0x0800u16) { 0x0880u16 } else { m }
+}
+
+/// The span of a `[:name:]` token whose name starts at `from`: `(name_lo, name_hi, next)` with
+/// `next` just past the closing `:]`, or `None` when no `:]` ends it before `pe`.
+@overflow(wrap)
+priv fn posix_class_span(pat: [u8], from: u64, pe: u64) -> Option<(u64, u64, u64)> {
+    let j: u64 = from
+    while j + 1u64 < pe {
+        if pat[j] == 58u8 && pat[j + 1u64] == 93u8 { return .Some((from, j, j + 2u64)) }
+        if pat[j] == 93u8 { return .None }
+        j = j + 1u64
+    }
+    Option.None
+}
+
+/// Returns the index just past the closing `]` of the class starting at `open`, or `open + 1`
+/// when `[` is unclosed inside `s[open..end]`. A `[:name:]` token is stepped over whole, so
+/// `[[:alpha:]]` closes at its second `]` rather than at the one ending `[:alpha:]`.
+@overflow(wrap)
+priv fn skip_class(s: [u8], open: u64, end: u64) -> u64 {
+    let i: u64 = open + 1u64
+    if i >= end { return open + 1u64 }
+    if s[i] == '!' || s[i] == 94u8 { i = i + 1u64 }
+    let first: bool = true
+    while i < end {
+        if s[i] == '[' && i + 1u64 < end && s[i + 1u64] == ':' {
+            if posix_class_span(s, i + 2u64, end) is .Some(sp) {
+                i = sp.2
+                first = false
+                continue
+            }
+        }
+        let b: u8 = s[i]
+        if !first && b == ']' { return i + 1u64 }
+        first = false
+        i = if b == '\\' && i + 1u64 < end { i + 2u64 } else { i + 1u64 }
+        // Match `match_class_impl`: a range endpoint `-` + `[` (e.g. `[0-[:alpha:]]`) consumes `[`
+        // literally rather than starting a POSIX class token.
+        if i + 1u64 < end && s[i] == '-' && s[i + 1u64] != ']' {
+            i = i + 1u64
+            i = if s[i] == '\\' && i + 1u64 < end { i + 2u64 } else { i + 1u64 }
+        }
+    }
+    open + 1u64
+}
+
+/// Whether `pat[ps..pe]` ends with an odd number of consecutive `\` bytes (a trailing unescaped `\`).
+@inline
+@overflow(wrap)
+priv fn trailing_bs_odd(pat: [u8], ps: u64, pe: u64) -> bool {
+    let bs: u64 = 0u64
+    let k: u64 = pe
+    while k > ps && pat[k - 1u64] == 92u8 {
+        bs = bs + 1u64
+        k = k - 1u64
+    }
+    (bs & 1u64) == 1u64
+}
+
+/// The byte where the pattern segment holding `from` ends: a `/` outside any closed `[...]`
+/// character class (skipping backslash-escaped non-`/` bytes such as `\[`), or `pat.len`.
+@overflow(wrap)
+priv fn pat_seg_end(pat: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    let n: u64 = pat.len
+    while i < n {
+        let b: u8 = pat[i]
+        if b == '/' { return i }
+        if b == '[' {
+            i = skip_class(pat, i, n)
+            continue
+        }
+        if b == '\\' && i + 1u64 < n && pat[i + 1u64] != 47u8 {
+            i = i + 2u64
+            continue
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+/// Byte offset where the final pattern segment starts (ignoring `/` inside closed `[...]`).
+@overflow(wrap)
+priv fn pat_leaf_start(pat: str, from: u64) -> u64 {
+    let seg: u64 = from
+    let n: u64 = pat.len
+    while seg < n {
+        let end: u64 = pat_seg_end(pat, seg)
+        if end >= n { return seg }
+        seg = end + 1u64
+    }
+    seg
+}
+
+@inline
+@overflow(wrap)
+priv fn seg_end_bytes(s: [u8], from: u64) -> u64 {
+    let n: u64 = s.len
+    if from <= n && n - from >= 32u64 { return std.bytes.find_byte(s, from, n, '/') }
+    let i: u64 = from
+    while i < n && s[i] != '/' { i += 1u64 }
+    i
+}
+
+@inline
+priv fn byte_eq(tb: u8, pb: u8, case_mode: CaseMode) -> bool {
+    if case_mode is CaseMode.Insensitive {
+        std.text.ascii_lower(tb) == std.text.ascii_lower(pb)
+    } else {
+        tb == pb
+    }
+}
+
+@inline
+priv fn in_range(tb: u8, lo: u8, hi: u8, case_mode: CaseMode) -> bool {
+    if tb >= lo && tb <= hi { return true }
+    if !(case_mode is CaseMode.Insensitive) { return false }
+    if std.text.is_ascii_alpha(tb) {
+        let alt: u8 = tb ^ 32u8
+        return alt >= lo && alt <= hi
+    }
+    false
+}
+
+/// Tests one `[...]` character class starting at `open` against byte `tb`. Supports `[!...]`,
+/// `[^...]`, literal leading `]`, ranges `a-z`, POSIX `[:alpha:]` classes, literal
+/// leading/trailing `-`, and `\` escapes. Unclosed `[` yields `ClassStep.Literal`; inverted
+/// ranges `[z-a]` yield `ClassStep.NoMatch`.
+@inline
+priv fn match_class(pat: [u8], open: u64, pe: u64, tb: u8, case_mode: CaseMode) -> ClassStep {
+    match_class_impl(pat, open, pe, tb, case_mode, false)
+}
+
+@overflow(wrap)
+priv fn match_class_impl(
+    pat: [u8], open: u64, pe: u64, tb: u8, case_mode: CaseMode, allow_slash: bool,
+) -> ClassStep {
+    let i: u64 = open + 1u64
+    if i >= pe { return ClassStep.Literal }
+    let negate: bool = pat[i] == 33u8 || pat[i] == 94u8
+    if negate { i = i + 1u64 }
+    if i >= pe { return ClassStep.Literal }
+    let first: bool = true
+    let found: bool = false
+    let bad_range: bool = false
+    while i < pe {
+        if !first && pat[i] == 93u8 {
+            if bad_range { return ClassStep.NoMatch }
+            let ok: bool = (allow_slash || tb != 47u8) && (if negate { !found } else { found })
+            return if ok { ClassStep.Matched { next: i + 1u64 } } else { ClassStep.NoMatch }
+        }
+        first = false
+        if pat[i] == 91u8 && i + 1u64 < pe && pat[i + 1u64] == 58u8 {
+            if posix_class_span(pat, i + 2u64, pe) is .Some(sp) {
+                if !found && tb < 128u8 {
+                    let pm: u16 = posix_class_mask(pat[sp.0..sp.1], case_mode)
+                    if (POSIX_LUT[tb.to_u64()] & pm) != 0u16 { found = true }
+                }
+                i = sp.2
+                continue
+            }
+        }
+        let lo: u8 = if pat[i] == 92u8 && i + 1u64 < pe {
+            let v: u8 = pat[i + 1u64]
+            i = i + 2u64
+            v
+        } else {
+            let v: u8 = pat[i]
+            i = i + 1u64
+            v
+        }
+        if i + 1u64 < pe && pat[i] == 45u8 && pat[i + 1u64] != 93u8 {
+            i = i + 1u64
+            let hi: u8 = if pat[i] == 92u8 && i + 1u64 < pe {
+                let v: u8 = pat[i + 1u64]
+                i = i + 2u64
+                v
+            } else {
+                let v: u8 = pat[i]
+                i = i + 1u64
+                v
+            }
+            if lo > hi {
+                bad_range = true
+            } else if in_range(tb, lo, hi, case_mode) {
+                found = true
+            }
+        } else if byte_eq(tb, lo, case_mode) {
+            found = true
+        }
+    }
+    ClassStep.Literal
+}
+
+/// Whether one path segment `text[ts..te]` matches pattern segment `pat[ps..pe]`: `*` any run
+/// inside it, `**` the same as one `*`, `?` one byte, `[...]` character classes, `\` literal
+/// escapes. One star is remembered and retried a byte further on a mismatch, so a star-heavy
+/// segment costs the pattern times the text.
+@inline
+priv fn seg_match(pat: [u8], ps: u64, pe: u64, text: [u8], ts: u64, te: u64, case_mode: CaseMode) -> bool {
+    seg_match_impl(pat, ps, pe, text, ts, te, case_mode, false)
+}
+
+@overflow(wrap)
+priv fn seg_match_impl(
+    pat: [u8], ps: u64, pe: u64, text: [u8], ts: u64, te: u64, case_mode: CaseMode, allow_slash: bool,
+) -> bool {
+    let fold: bool = case_mode is CaseMode.Insensitive
+    let p: u64 = ps
+    let t: u64 = ts
+    let star_next: u64 = pe + 1u64
+    let at: u64 = ts
+    loop {
+        if p < pe && pat[p] == 42u8 {
+            p = p + 1u64
+            while p < pe && pat[p] == 42u8 { p = p + 1u64 }
+            if p >= pe { return true }
+            star_next = p
+            at = t
+            let next_c: u8 = pat[p]
+            if next_c != 63u8 && next_c != 91u8 && next_c != 92u8 {
+                t = find_byte_ci(text, t, te, next_c, fold)
+                if t >= te { return false }
+                at = t; p = p + 1u64; t = t + 1u64
+            }
+            continue
+        }
+        if p < pe && t < te {
+            let c: u8 = pat[p]
+            let tb: u8 = text[t]
+            if c == 63u8 {
+                p = p + 1u64
+                t = t + 1u64
+                continue
+            }
+            if c == '\\' {
+                if p + 1u64 >= pe { return false }
+                if byte_eq(tb, pat[p + 1u64], case_mode) {
+                    p = p + 2u64
+                    t = t + 1u64
+                    continue
+                }
+            } else if c == '[' {
+                match match_class_impl(pat, p, pe, tb, case_mode, allow_slash) {
+                    ClassStep.Matched { next } => {
+                        p = next
+                        t = t + 1u64
+                        continue
+                    },
+                    ClassStep.Literal => {
+                        if tb == 91u8 {
+                            p = p + 1u64
+                            t = t + 1u64
+                            continue
+                        }
+                    },
+                    ClassStep.NoMatch => (),
+                }
+            } else if byte_eq(tb, c, case_mode) {
+                p = p + 1u64
+                t = t + 1u64
+                continue
+            }
+        }
+        if p >= pe && t >= te { return true }
+        if star_next > pe || at >= te { return false }
+        at = at + 1u64
+        p = star_next
+        let sc: u8 = pat[p]
+        if sc != 63u8 && sc != 91u8 && sc != 92u8 {
+            at = find_byte_ci(text, at, te, sc, fold)
+            if at >= te { return false }
+            t = at + 1u64; p = p + 1u64
+        } else {
+            t = at
+        }
+    }
+}
+
+/// Finds `c` in `s[from..to]` (case-folding ASCII when `fold` is true), returning `to` on miss.
+@inline
+@overflow(wrap)
+priv fn find_byte_ci(s: [u8], from: u64, to: u64, c: u8, fold: bool) -> u64 {
+    if from >= to || to > s.len { return to }
+    if !fold {
+        if to - from >= 32u64 { return std.bytes.find_byte(s, from, to, c) }
+        let i: u64 = from
+        while i < to && s[i] != c { i += 1u64 }
+        return i
+    }
+    let lo: u8 = c | 32u8
+    let alpha: bool = lo >= 97u8 && lo <= 122u8
+    if to - from > 16u64 {
+        return if alpha { std.bytes.find_byte2(s, from, to, lo, lo ^ 32u8) } else { std.bytes.find_byte(s, from, to, c) }
+    }
+    let i: u64 = from
+    if alpha { while i < to && (s[i] | 32u8) != lo { i += 1u64 } } else { while i < to && s[i] != c { i += 1u64 } }
+    i
+}
+
+/// The byte where `rel`'s leaf name starts, searching no earlier than `sub`.
+@inline
+@overflow(wrap)
+priv fn leaf_start(rel: str, sub: u64) -> u64 {
+    let k: u64 = rel.len
+    while k > sub { if rel.byte(k - 1u64) == '/' { break }; k -= 1u64 }
+    k
+}
+
+@inline
+@overflow(wrap)
+priv fn leaf_start_bytes(rel: [u8], sub: u64) -> u64 {
+    let k: u64 = rel.len
+    while k > sub { if rel[k - 1u64] == 47u8 { break }; k -= 1u64 }
+    k
+}

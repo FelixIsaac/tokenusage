@@ -1,0 +1,138 @@
+/// Walks JSON in place: finds the fields a report needs and steps over everything else without
+/// building a tree. Positions are byte offsets into the line; [[BAD]] means malformed.
+namespace tu
+
+const BAD: u64 = 0xffff_ffff_ffff_ffffu64
+
+/// The raw bytes `a..b` of a string, between its quotes.
+@derive(Copy)
+struct Span { a: u64, b: u64 }
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 }
+
+@inline
+fn skip_space(d: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < d.len && is_space(d[i]) { i = i + 1u64 }
+    i
+}
+
+/// The offset of the quote that closes a string whose contents start at `from`, or [[BAD]].
+@inline
+fn string_end(d: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < d.len {
+        let hit: u64 = std.bytes.find_byte2(d, i, d.len, 34u8, 92u8)
+        if hit >= d.len { return BAD }
+        if d[hit] == 34u8 { return hit }
+        i = hit + 2u64
+    }
+    BAD
+}
+
+/// The offset just after the value that starts at `at`, or [[BAD]].
+fn skip_value(d: [u8], at: u64) -> u64 {
+    if at >= d.len { return BAD }
+    let c: u8 = d[at]
+    if c == 34u8 {
+        let e: u64 = string_end(d, at + 1u64)
+        return if e == BAD { BAD } else { e + 1u64 }
+    }
+    if c == 123u8 || c == 91u8 {
+        let depth: u64 = 1u64
+        let i: u64 = at + 1u64
+        while i < d.len {
+            let x: u8 = d[i]
+            if x == 34u8 {
+                let e: u64 = string_end(d, i + 1u64)
+                if e == BAD { return BAD }
+                i = e + 1u64
+            } else {
+                i = i + 1u64
+                if x == 123u8 || x == 91u8 { depth = depth + 1u64 }
+                else if x == 125u8 || x == 93u8 {
+                    depth = depth - 1u64
+                    if depth == 0u64 { return i }
+                }
+            }
+        }
+        return BAD
+    }
+    let i: u64 = at
+    while i < d.len {
+        let x: u8 = d[i]
+        if x == 44u8 || x == 125u8 || x == 93u8 || is_space(x) { break }
+        i = i + 1u64
+    }
+    if i == at { BAD } else { i }
+}
+
+/// Steps through one object: call [[Obj.next]] for each key, read the value at `i`, then hand back
+/// where the value ended with [[Obj.done]].
+struct Obj { i: u64, first: bool = true, bad: bool = false }
+
+/// `.None` when the value at `at` is not an object.
+@inline
+fn Obj.open(d: [u8], at: u64) -> Option<Obj> {
+    if at < d.len && d[at] == 123u8 { .Some(Obj { i: at + 1u64 }) } else { .None }
+}
+
+/// The next key, with `i` at its value. `.None` at the end (`i` just after the brace) or when
+/// the object is malformed (`bad`).
+fn Obj.next(mut o: Obj, d: [u8]) -> Option<Span> {
+    let i: u64 = skip_space(d, o.i)
+    if i < d.len && d[i] == 125u8 { o.i = i + 1u64; return .None }
+    if !o.first {
+        if i >= d.len || d[i] != 44u8 { o.bad = true; return .None }
+        i = skip_space(d, i + 1u64)
+    }
+    o.first = false
+    if i >= d.len || d[i] != 34u8 { o.bad = true; return .None }
+    let e: u64 = string_end(d, i + 1u64)
+    if e == BAD { o.bad = true; return .None }
+    let v: u64 = skip_space(d, e + 1u64)
+    if v >= d.len || d[v] != 58u8 { o.bad = true; return .None }
+    o.i = skip_space(d, v + 1u64)
+    .Some(Span { a: i + 1u64, b: e })
+}
+
+/// Records where the current value ended.
+@inline
+fn Obj.done(mut o: Obj, end: u64) { if end == BAD { o.bad = true } else { o.i = end } }
+
+/// The string at `at`, or `.None` when the value there is something else.
+@inline
+fn string_at(d: [u8], at: u64) -> Option<Span> {
+    if at >= d.len || d[at] != 34u8 { return .None }
+    let e: u64 = string_end(d, at + 1u64)
+    if e == BAD { .None } else { .Some(Span { a: at + 1u64, b: e }) }
+}
+
+@inline
+fn is_word(d: [u8], s: Span, word: [u8]) -> bool { std.bytes.eq(d[s.a..s.b], word) }
+
+/// A count at `at`: a whole number, a decimal cut to its whole part, or a number in quotes.
+/// Negative numbers count as 0, and `null` as `.None`.
+fn count_at(d: [u8], at: u64) -> Option<u64> {
+    if at >= d.len || d[at] == 110u8 { return .None }
+    let i: u64 = if d[at] == 34u8 { at + 1u64 } else { at }
+    if i < d.len && d[i] == 45u8 { return .Some(0u64) }
+    let n: u64 = 0u64
+    let from: u64 = i
+    while i < d.len && d[i] >= 48u8 && d[i] <= 57u8 {
+        if i - from >= 18u64 { return .Some(n) }
+        n = n * 10u64 + (d[i] - 48u8).to_u64()
+        i = i + 1u64
+    }
+    if i == from { .None } else { .Some(n) }
+}
+
+/// The text of a string value with its escapes resolved.
+fn text_of(d: [u8], s: Span) -> str {
+    if std.bytes.find_byte(d, s.a, s.b, 92u8) < s.b {
+        let at: u64 = s.a - 1u64
+        return try { std.json.get_str(d, mut at)? } catch { std.json.Bad { .. } => "" }
+    }
+    try { std.bytes.to_str(d[s.a..s.b])? } catch { std.Malformed { .. } => "" }
+}

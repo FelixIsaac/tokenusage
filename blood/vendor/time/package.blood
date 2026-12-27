@@ -1,0 +1,13 @@
+/// `time`: pure-Blood RFC 8536 / RFC 9636 TZif (v1–v4) reader, POSIX TZ footer evaluator, and
+/// named time-zone loader. `TimeZone.parse` and all offset/local-time queries are pure (`needs {}`);
+/// `load_from_dir` and `load_system` are the only functions requiring `std.sys.Fs`. Zero `unsafe`,
+/// zero FFI.
+Package {
+    name: "time"
+    src: "."
+    caps: [.Fs]
+    batches: [
+        Batch { name: "time", include: ["pkg/time/*.blood"], exclude: ["pkg/time/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/time/*_tests.blood"] }
+    ]
+}

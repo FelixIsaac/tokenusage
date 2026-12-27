@@ -1,0 +1,411 @@
+/// The glob an ignore rule, a `--glob` filter and an `-E` exclude all share: `*` any run inside
+/// one path segment, `**` zero or more whole segments, `?` one byte but not a slash, `[abc]` /
+/// `[a-z]` / `[!abc]` / `[^abc]` character classes (including the POSIX `[[:alpha:]]` classes),
+/// `\` backslash escapes, and bounded `{a,b,c}` brace expansion (`<= MAX_BRACE_VARIANTS`).
+/// [[glob_at_bytes_with]] also accepts `GlobOptions { cross_separator: true }` for flat matching where
+/// `*`, `?`, and `[...]` may match `'/'` and `**` collapses to `*`. Matching is forward-only: a
+/// single star is remembered and retried one byte further on a mismatch, so `a*a*a*a*b` costs the
+/// pattern times the text and never doubles per star.
+namespace walk
+
+/// Hard cap on expanded `{a,b,c}` variants so nested or repeated brace groups cannot exhaust CPU
+/// or memory.
+priv const MAX_BRACE_VARIANTS: u64 = 256
+
+/// Hard cap on the total bytes one brace expansion may hold, so a long literal multiplied by
+/// `MAX_BRACE_VARIANTS` (a 4 MiB ignore line times 256 is a gigabyte) stays bounded; a group that
+/// would overflow it stays literal, like one over `MAX_BRACE_VARIANTS`.
+priv const MAX_BRACE_BYTES: u64 = 65_536
+
+/// Maximum brace-expansion passes (guards deeply nested single-branch `{{{{a}}}}` inputs).
+priv const MAX_BRACE_PASSES: u64 = 32
+
+/// Outcome of testing one `[...]` character class against a single text byte.
+@derive(Copy)
+priv enum ClassStep {
+    /// No closing `]` in the segment: treat the opening `[` as a literal byte.
+    Literal,
+    /// Valid class matched; resume pattern matching at `next` (just past `]`).
+    Matched { next: u64 },
+    /// Valid class did not match (or contained an inverted range like `[z-a]`).
+    NoMatch,
+}
+
+/// One glob: matched against the leaf name, or the whole relative path when anchored (a leading
+/// `/` or an interior `/`). A trailing `/` restricts matches to directories (`dir_only`), and a
+/// leading `!` negates the rule. Brace patterns cache their variants at parse time;
+/// `brace_pattern` and `brace_variants` are an internal parse cache, not part of the glob's
+/// logical identity (ignored by `Eq` and `Show`), and are defaulted so field-wise literals keep
+/// working. `brace_variants` applies only while `brace_pattern == pattern`, so an in-place
+/// `pattern` mutation cannot serve stale variants.
+pub struct Glob {
+    pub pattern: str,
+    pub negated: bool,
+    pub dir_only: bool,
+    pub anchored: bool,
+    pub case_insensitive: bool = false,
+    /// Internal parse cache key: the `pattern` text `brace_variants` was expanded from.
+    pub brace_pattern: str = "",
+    /// Internal parse cache: brace variants expanded from `brace_pattern` at parse time.
+    pub brace_variants: Vec<str> = [],
+}
+
+impl std.Eq for Glob {
+    @inline
+    fn eq(a: Glob, b: Glob) -> bool {
+        a.pattern == b.pattern && a.negated == b.negated && a.dir_only == b.dir_only
+            && a.anchored == b.anchored && a.case_insensitive == b.case_insensitive
+    }
+}
+
+impl std.Show for Glob {
+    fn show(x: Self, mut s: str) {
+        s.push("Glob { pattern: ")
+        s.push(x.pattern)
+        s.push(", negated: ")
+        s.push(if x.negated { "true" } else { "false" })
+        s.push(", dir_only: ")
+        s.push(if x.dir_only { "true" } else { "false" })
+        s.push(", anchored: ")
+        s.push(if x.anchored { "true" } else { "false" })
+        s.push(", case_insensitive: ")
+        s.push(if x.case_insensitive { "true" } else { "false" })
+        s.push(" }")
+    }
+}
+
+@overflow(wrap)
+priv fn parse_glob_with_case(text: str, case_insensitive: bool) -> Glob {
+    let lo: u64 = 0u64
+    let hi: u64 = text.len
+    let negated: bool = hi > lo && text.byte(lo) == '!'
+    if negated { lo = lo + 1u64 }
+    let dir_only: bool = false
+    if hi > lo && text.byte(hi - 1u64) == '/' {
+        dir_only = true
+        hi = hi - 1u64
+    }
+    let lead: bool = hi > lo && text.byte(lo) == '/'
+    let has_brace: bool = has_byte_range(text, lo, hi, 123u8)
+    if lead && !has_brace { lo = lo + 1u64 }
+    let anchored: bool = lead || has_byte_range(text, lo, hi, 47u8)
+    let pattern: str = text[lo..hi].clone()
+    let has_brace_cache: bool = has_brace
+    let brace_pattern: str = if has_brace_cache { pattern.clone() } else { "" }
+    let brace_variants: Vec<str> = if has_brace_cache { expand_braces(pattern) } else { Vec.new() }
+    Glob { pattern, negated, dir_only, anchored, case_insensitive, brace_pattern, brace_variants }
+}
+
+pub fn Glob.parse(text: str) -> Glob { parse_glob_with_case(text, false) }
+
+/// Parses a case-insensitive glob (`--iglob`) matching ASCII case-insensitively.
+pub fn Glob.parse_case_insensitive(text: str) -> Glob { parse_glob_with_case(text, true) }
+
+@overflow(wrap)
+pub fn Glob.matches(g: Glob, rel: str, kind: EntryKind) -> bool {
+    match_glob_with_leaf(g, rel, leaf_start(rel, 0u64), kind)
+}
+
+/// Matches a single glob against `rel` using a precomputed `leaf` offset.
+@overflow(wrap)
+priv fn match_glob_with_leaf(g: Glob, rel: str, leaf: u64, kind: EntryKind) -> bool {
+    let pat: str = g.pattern
+    if pat.len == 0u64 || (g.dir_only && !(kind is EntryKind.Dir)) { return false }
+    let case_mode: CaseMode = if g.case_insensitive { CaseMode.Insensitive } else { CaseMode.Sensitive }
+    if g.anchored {
+        if has_byte_from(pat, 0u64, 123u8) {
+            return glob_match_braces(g, pat, g.dir_only, rel, leaf, kind, case_mode)
+        }
+        glob_at_impl(pat, 0u64, rel, 0u64, case_mode, false)
+    } else {
+        glob_at_impl_cached(pat, 0u64, rel, leaf, case_mode, true, g.brace_pattern, g.brace_variants.view_of())
+    }
+}
+
+/// Whether `globs` shuts `rel` out: rules run in order with the last match winning (`!G`
+/// re-includes what an earlier plain glob excluded).
+@overflow(wrap)
+pub fn excluded(globs: Vec<Glob>, rel: str, kind: EntryKind) -> bool {
+    let n: u64 = globs.len()
+    if n == 0u64 { return false }
+    let leaf: u64 = leaf_start(rel, 0u64)
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        if match_glob_with_leaf(globs[i], rel, leaf, kind) {
+            return !globs[i].negated
+        }
+    }
+    false
+}
+
+/// Reusable raw-byte scratch buffers for joining `"$parent_rel/$name"` at most once per entry
+/// across exclude, ignore, and allow checks and for joining `"$base/$rel"` for anchored ancestor
+/// rules without allocating per rule match.
+pub struct EntryScratch {
+    priv buf: std.bytes.Bytes,
+    priv ready: bool,
+    /// Join buffer reused across anchored ancestor rule checks; defaulted so internal field-wise literals stay valid.
+    priv anc_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn EntryScratch.new() -> EntryScratch {
+    EntryScratch { buf: std.bytes.Bytes.new(), ready: false }
+}
+
+@inline
+pub fn EntryScratch.reset(mut s: EntryScratch) {
+    s.ready = false
+}
+
+/// Matches a single `Glob` against split raw byte slices `(parent_rel, name)` under `flavor`,
+/// materializing `"$parent_rel/$name"` into `scratch` at most once per entry when an anchored
+/// multi-segment pattern runs (normalizing `'\\'` in `parent_rel` to `'/'` under Windows).
+@inline
+@overflow(wrap)
+priv fn match_glob_entry_in(
+    flavor: std.path.PathFlavor, g: Glob, parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> bool {
+    if g.dir_only && !(kind is EntryKind.Dir) { return false }
+    let pat: str = g.pattern
+    if pat.len == 0u64 { return false }
+    let case_mode: CaseMode = if g.case_insensitive { CaseMode.Insensitive } else { CaseMode.Sensitive }
+    if g.anchored && has_byte_from(pat, 0u64, 123u8) {
+        if parent_rel.len == 0u64 {
+            return glob_match_braces(g, pat, g.dir_only, name, 0u64, kind, case_mode)
+        }
+        if !scratch.ready {
+            fill_joined_rel_in(flavor, mut scratch.buf, parent_rel, name)
+            scratch.ready = true
+        }
+        return glob_match_braces(g, pat, g.dir_only, scratch.buf.view_of(), parent_rel.len + 1u64, kind, case_mode)
+    }
+    let pn: u64 = pat.len
+    if !g.anchored || parent_rel.len == 0u64 {
+        return glob_at_impl_cached(pat, 0u64, name, 0u64, case_mode, true, g.brace_pattern, g.brace_variants.view_of())
+    }
+    let gs: u64 = strip_globstar_prefix(pat)
+    let trail_gs: bool = pn >= 4u64 && pat.byte(pn - 3u64) == '/' && pat.byte(pn - 2u64) == 42u8 && pat.byte(pn - 1u64) == 42u8
+    if gs > 0u64 && !has_byte_range(pat, gs, pn, 47u8) {
+        return leaf_seg_fast(pat, gs, pn, name, 0u64, name.len, case_mode)
+    }
+    if trail_gs && gs > 0u64 && pn >= gs + 4u64 && pat.byte(gs) != '/' && pat.byte(pn - 4u64) != '/' && is_path_lit_range(pat, gs, pn - 3u64) {
+        return has_seg_seq_in(flavor, parent_rel, 0u64, parent_rel.len, pat, gs, pn - 3u64 - gs, pat.byte(pn - 4u64), case_mode)
+    }
+    if trail_gs && gs == 0u64 && is_path_lit_range(pat, 0u64, pn - 3u64) {
+        let plen: u64 = pn - 3u64
+        return (plen == parent_rel.len || (plen < parent_rel.len && std.path.is_sep_in(flavor, parent_rel[plen])))
+            && path_bytes_eq_in(flavor, pat, 0u64, parent_rel, 0u64, plen, case_mode)
+    }
+    if !scratch.ready {
+        fill_joined_rel_in(flavor, mut scratch.buf, parent_rel, name)
+        scratch.ready = true
+    }
+    glob_at_plain(pat, 0u64, scratch.buf.view_of(), 0u64, case_mode)
+}
+
+/// Zero-allocation raw-byte exclusion check over split `(parent_rel, leaf)` byte slices under
+/// `flavor` (supporting arbitrary non-UTF-8 filenames and normalizing Windows `'\\'` in
+/// `parent_rel` to `'/'`).
+priv fn excluded_bytes_in(
+    flavor: std.path.PathFlavor, globs: Vec<Glob>, parent_rel: [u8], leaf: [u8], kind: EntryKind, mut scratch: std.bytes.Bytes,
+) -> bool {
+    let es: EntryScratch = EntryScratch { buf: move scratch, ready: false }
+    let hit: bool = match exclude_verdict_entry_in(flavor, globs.view_of(), parent_rel, leaf, kind, mut es) {
+        .Some(value) => value,
+        .None => false,
+    }
+    scratch = move es.buf
+    hit
+}
+
+/// Zero-allocation raw-byte exclusion check over split `(parent_rel, leaf)` byte slices using the
+/// host OS's path flavor.
+pub fn excluded_bytes(
+    globs: Vec<Glob>, parent_rel: [u8], leaf: [u8], kind: EntryKind, mut scratch: std.bytes.Bytes,
+) -> bool {
+    excluded_bytes_in(std.path.host_flavor(), globs, parent_rel, leaf, kind, mut scratch)
+}
+
+@inline
+@overflow(wrap)
+priv fn glob_entry_quick_reject(g: Glob, parent_rel: [u8], name: [u8], is_dir: bool) -> bool {
+    if g.dir_only && !is_dir { return true }
+    let pat: str = g.pattern
+    let pn: u64 = pat.len
+    if pn == 0u64 { return true }
+    if g.case_insensitive { return false }
+    let lb: u8 = pat.byte(pn - 1u64)
+    if lb != 42u8 && lb != 63u8 && lb != 93u8 && lb != 92u8 && lb != 47u8 && lb != 125u8 {
+        if name.len == 0u64 || name[name.len - 1u64] != lb { return true }
+    }
+    let fb: u8 = pat.byte(0u64)
+    if fb != 42u8 && fb != 63u8 && fb != 91u8 && fb != 92u8 && fb != 47u8 && fb != 123u8 {
+        if g.anchored && parent_rel.len > 0u64 { return parent_rel[0u64] != fb && !(name.len > 0u64 && name[0u64] == fb && has_byte_from(pat, 1u64, 123u8)) }
+        return name.len == 0u64 || name[0u64] != fb
+    }
+    false
+}
+
+/// Zero-alloc three-way exclude verdict over split raw byte slices `(parent_rel, name)` under
+/// `flavor`: `Some(true)` excludes (`G`), `Some(false)` re-includes (`!G`), `None` = no match.
+@overflow(wrap)
+priv fn exclude_verdict_entry_in(
+    flavor: std.path.PathFlavor, globs: [Glob], parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> Option<bool> {
+    let is_dir: bool = kind is EntryKind.Dir
+    let i: u64 = globs.len
+    while i > 0u64 {
+        i = i - 1u64
+        let g: Glob = globs[i]
+        if !glob_entry_quick_reject(g, parent_rel, name, is_dir) && match_glob_entry_in(flavor, g, parent_rel, name, kind, mut scratch) {
+            return .Some(!g.negated)
+        }
+    }
+    Option.None
+}
+
+/// Zero-alloc three-way exclude verdict over split raw byte slices `(parent_rel, name)` using the
+/// host OS's path flavor.
+pub fn exclude_verdict_entry(
+    globs: [Glob], parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> Option<bool> {
+    exclude_verdict_entry_in(std.path.host_flavor(), globs, parent_rel, name, kind, mut scratch)
+}
+
+/// Whether `globs` contains at least one positive (non-negated, non-empty) include rule.
+pub fn has_positive_glob(globs: [Glob]) -> bool {
+    for i in 0..globs.len {
+        if globs[i].pattern.len > 0u64 && !globs[i].negated { return true }
+    }
+    false
+}
+
+/// Zero-alloc raw-byte variant of `allowed` over split `(parent_rel, name)` slices under `flavor`.
+@overflow(wrap)
+priv fn allowed_entry_in(
+    flavor: std.path.PathFlavor, globs: [Glob], parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> bool {
+    let is_dir: bool = kind is EntryKind.Dir
+    let has_pos: bool = false
+    let i: u64 = globs.len
+    while i > 0u64 {
+        i = i - 1u64
+        let g: Glob = globs[i]
+        if g.pattern.len == 0u64 { continue }
+        let neg: bool = g.negated
+        if !neg { has_pos = true }
+        if !glob_entry_quick_reject(g, parent_rel, name, is_dir) && match_glob_entry_in(flavor, g, parent_rel, name, kind, mut scratch) {
+            return !neg
+        }
+    }
+    !has_pos
+}
+
+/// Zero-alloc raw-byte variant of `allowed` over split `(parent_rel, name)` slices: last matching
+/// rule wins (`!G` rejects, plain `G` allows), defaulting to `!has_positive`.
+pub fn allowed_entry(
+    globs: [Glob], parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> bool {
+    allowed_entry_in(std.path.host_flavor(), globs, parent_rel, name, kind, mut scratch)
+}
+
+/// Writes `"$parent_rel/$name"` into reusable byte buffer `scratch`, normalizing `'\\'` in
+/// `parent_rel` to `'/'` under `PathFlavor.Windows` while preserving literal `'\\'` on POSIX.
+@overflow(wrap)
+priv fn fill_joined_rel_in(
+    flavor: std.path.PathFlavor, mut scratch: std.bytes.Bytes, parent_rel: [u8], name: [u8],
+) {
+    let need: u64 = parent_rel.len + 1u64 + name.len
+    scratch.clear()
+    if scratch.cap() < need {
+        let cap: u64 = if need > 256u64 { need } else { 256u64 }
+        scratch.reserve(cap)
+    }
+    if (flavor is std.path.PathFlavor.Windows) && has_byte_from(parent_rel, 0u64, 92u8) {
+        for i in 0..parent_rel.len {
+            let b: u8 = parent_rel[i]
+            scratch.push_byte(if b == '\\' { 47u8 } else { b })
+        }
+    } else {
+        scratch.push_bytes(parent_rel)
+    }
+    scratch.push_byte(47u8)
+    scratch.push_bytes(name)
+}
+
+/// Whether `globs` allows `rel`: rules run in order with the last match winning (`!G` rejects,
+/// plain `G` allows). When no rule matches, `rel` is allowed only if no positive glob is present.
+@overflow(wrap)
+pub fn allowed(globs: Vec<Glob>, rel: str, kind: EntryKind) -> bool {
+    let n: u64 = globs.len()
+    if n == 0u64 { return true }
+    let leaf: u64 = leaf_start(rel, 0u64)
+    let has_pos: bool = false
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        let pat: str = globs[i].pattern
+        if pat.len == 0u64 { continue }
+        let neg: bool = globs[i].negated
+        if !neg { has_pos = true }
+        if match_glob_with_leaf(globs[i], rel, leaf, kind) {
+            return !neg
+        }
+    }
+    !has_pos
+}
+
+/// Whether `text[ti..]` matches `pat[pi..]` under `case_mode`. Supports `*`, `**`,
+/// `?`, `[...]` classes, `\` escapes, and bounded `{a,b,c}` brace expansion.
+pub fn glob_at(pat: str, pi: u64, text: str, ti: u64, case_mode: CaseMode) -> bool {
+    if pi > pat.len || ti > text.len { return false }
+    glob_at_impl(pat, pi, text, ti, case_mode, false)
+}
+
+/// Options for [[glob_at_bytes_with]]. Defaults match [[glob_at_bytes]] (`case_insensitive: false`,
+/// `cross_separator: false`): ASCII case-sensitive, with `*`, `?`, and `[...]` restricted to one
+/// `'/'`-separated segment and only `**` spanning zero or more whole segments.
+@derive(Eq, Show, Copy)
+pub struct GlobOptions {
+    /// Fold ASCII case (`A`–`Z` matches `a`–`z`) in literals, ranges, and POSIX classes.
+    pub case_insensitive: bool = false,
+    /// Allow `*`, `?`, and `[...]` classes (including negated `[!...]`/`[^...]` and POSIX
+    /// `[:name:]` classes) to match `'/'`, like POSIX `fnmatch` without `FNM_PATHNAME`. When `true`,
+    /// `'/'` is an ordinary literal byte and `**` collapses to `*` (so `a/**/b` requires two `'/'`
+    /// bytes and does not match `a/b`, and `**/b` requires a `'/'` before `b`); when `false`, `**`
+    /// spans zero or more whole segments.
+    pub cross_separator: bool = false,
+}
+
+/// Default options for [[glob_at_bytes_with]] (case-sensitive, single-segment `*`, `?`, `[...]`).
+pub fn GlobOptions.default() -> GlobOptions { GlobOptions {} }
+
+/// Whether the raw bytes `text` match the whole of `pat` under `case_mode`: the
+/// byte core [[glob_at]] runs on, for a name (or a whole path) that is not valid UTF-8. Every step
+/// reads bytes, so an ill-formed scalar is scanned like any other run the pattern's atoms name.
+///
+/// `*`, `?`, and `[...]` stay inside one `'/'`-separated path segment and only `**` spans zero or
+/// more whole segments. For flat matching where wildcards may match `'/'`, call
+/// [[glob_at_bytes_with]] with `GlobOptions { cross_separator: true }`.
+pub fn glob_at_bytes(pat: str, text: [u8], case_mode: CaseMode) -> bool {
+    glob_at_impl(pat, 0u64, text, 0u64, case_mode, false)
+}
+
+/// Whether the raw bytes `text` match the whole of `pat` under `options`: supports `*`, `**`,
+/// `?`, `[...]` classes (including `[!...]`, `[^...]`, and POSIX `[:name:]`), `\` escapes, and
+/// bounded `{a,b,c}` brace expansion over arbitrary (possibly non-UTF-8) byte slices.
+///
+/// When `options.cross_separator` is `false` (default), `*`, `?`, and `[...]` stay inside one
+/// `'/'`-separated segment and `**` spans zero or more whole segments, matching [[glob_at_bytes]].
+/// When `options.cross_separator` is `true`, `'/'` is treated as an ordinary literal byte, `*`, `?`,
+/// and `[...]` may match `'/'`, and `**` collapses to `*` (matching POSIX `fnmatch` without
+/// `FNM_PATHNAME`). Matching stays forward-only (single remembered star) and allocates nothing on
+/// the heap unless general brace expansion runs (literal `*.{ext,...}` lists stay zero-alloc).
+pub fn glob_at_bytes_with(pat: str, text: [u8], options: GlobOptions) -> bool {
+    let case_mode: CaseMode = if options.case_insensitive { CaseMode.Insensitive } else { CaseMode.Sensitive }
+    if options.cross_separator {
+        return glob_at_flat(pat, 0u64, text, 0u64, case_mode)
+    }
+    glob_at_impl(pat, 0u64, text, 0u64, case_mode, false)
+}

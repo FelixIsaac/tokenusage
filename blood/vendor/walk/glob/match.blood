@@ -1,0 +1,594 @@
+/// Flat, plain, and globstar matching helpers and bounded `{a,b,c}` brace expansion.
+namespace walk
+
+/// Brace-aware flat matcher where `'/'` is an ordinary literal byte, `*`, `?`, and `[...]` may
+/// match `'/'`, and `**` collapses to `*`.
+priv fn glob_at_flat(pat: str, pi: u64, text: [u8], ti: u64, case_mode: CaseMode) -> bool {
+    let pn: u64 = pat.len
+    let tn: u64 = text.len
+    if pi > pn || ti > tn { return false }
+    if !has_byte_from(pat, pi, '{') {
+        return leaf_seg_fast_impl(pat, pi, pn, text, ti, tn, case_mode, true)
+    }
+    if try_ext_brace_match(pat, pi, text, ti, case_mode, true) is .Some(value) {
+        return value
+    }
+    let variants: Vec<str> = expand_braces(pat[pi..pn].clone())
+    for v in variants {
+        if leaf_seg_fast_impl(v, 0u64, v.len, text, ti, tn, case_mode, true) { return true }
+    }
+    false
+}
+
+/// Scans `pat[pi..]` once, returning bit 1 if `'{'` is present and bit 2 if `'/'` is present.
+@inline
+@overflow(wrap)
+priv fn scan_brace_slash(pat: str, pi: u64) -> u8 {
+    let flags: u8 = 0u8
+    let i: u64 = pi
+    let n: u64 = pat.len
+    while i < n {
+        let b: u8 = pat.byte(i)
+        if b == '{' { return flags | 1u8 }
+        if b == '/' { flags = flags | 2u8 }
+        i = i + 1u64
+    }
+    flags
+}
+
+@overflow(wrap)
+priv fn glob_at_impl(pat: str, pi: u64, text: [u8], ti: u64, case_mode: CaseMode, text_is_leaf: bool) -> bool {
+    glob_at_impl_cached(pat, pi, text, ti, case_mode, text_is_leaf, "", [])
+}
+
+@inline
+@overflow(wrap)
+priv fn glob_at_impl_cached(
+    pat: str, pi: u64, text: [u8], ti: u64, case_mode: CaseMode, text_is_leaf: bool, cache_pat: str, cache_variants: [str],
+) -> bool {
+    let pn: u64 = pat.len
+    let tn: u64 = text.len
+    let fold: bool = case_mode is CaseMode.Insensitive
+    if !fold && pi < pn {
+        let fb: u8 = pat.byte(pi)
+        if fb != 42u8 && fb != 63u8 && fb != 91u8 && fb != 92u8 && fb != 47u8 && fb != 123u8 {
+            if ti >= tn || text[ti] != fb { return false }
+        }
+        let lb: u8 = pat.byte(pn - 1u64)
+        if lb != 42u8 && lb != 63u8 && lb != 93u8 && lb != 92u8 && lb != 47u8 && lb != 125u8 {
+            if ti >= tn || text[tn - 1u64] != lb { return false }
+        }
+    }
+    if text_is_leaf && !fold {
+        if pn >= pi + 4u64 && pat.byte(pi) == 42u8 && pat.byte(pn - 1u64) == '}' {
+            match try_ext_brace_match(pat, pi, text, ti, CaseMode.Sensitive, true) {
+                .Some(value) => return value,
+                .None => (),
+            }
+        }
+        if pi < pn && pat.byte(pi) == 42u8 {
+            let s: u64 = pi + 1u64
+            while s < pn && pat.byte(s) == 42u8 { s = s + 1u64 }
+            if s >= pn { return true }
+            let pi2: u64 = pn
+            let ti2: u64 = tn
+            let fell_back: bool = false
+            while pi2 > s {
+                let pb: u8 = pat.byte(pi2 - 1u64)
+                if pb == 42u8 || pb == 63u8 || pb == 91u8 || pb == 92u8 || pb == 93u8 || pb == 47u8 || pb == 123u8 || pb == 125u8 {
+                    fell_back = true
+                    break
+                }
+                if ti2 <= ti || text[ti2 - 1u64] != pb { return false }
+                pi2 = pi2 - 1u64
+                ti2 = ti2 - 1u64
+            }
+            if !fell_back { return true }
+        }
+        let bs: u8 = scan_brace_slash(pat, pi)
+        if (bs & 1u8) == 0u8 {
+            if (bs & 2u8) == 0u8 {
+                return leaf_seg_fast(pat, pi, pn, text, ti, tn, CaseMode.Sensitive)
+            }
+            return glob_at_plain(pat, pi, text, ti, CaseMode.Sensitive)
+        }
+    } else if !has_byte_from(pat, pi, 123u8) {
+        return glob_at_plain(pat, pi, text, ti, case_mode)
+    } else {
+        match try_ext_brace_match(pat, pi, text, ti, case_mode, text_is_leaf) {
+            .Some(value) => return value,
+            .None => (),
+        }
+    }
+    if pi == 0u64 && cache_variants.len() > 0u64 && cache_pat == pat {
+        return glob_at_brace_variants(cache_variants, text, ti, case_mode)
+    }
+    glob_at_braces_slow(pat, pi, text, ti, case_mode)
+}
+
+priv fn glob_at_brace_variants(variants: [str], text: [u8], ti: u64, case_mode: CaseMode) -> bool {
+    for i in 0..variants.len() {
+        if glob_at_plain(variants[i], 0u64, text, ti, case_mode) { return true }
+    }
+    false
+}
+
+priv fn glob_at_braces_slow(pat: str, pi: u64, text: [u8], ti: u64, case_mode: CaseMode) -> bool {
+    let sub: str = pat[pi..pat.len].clone()
+    let variants: Vec<str> = expand_braces(sub)
+    glob_at_brace_variants(variants.view_of(), text, ti, case_mode)
+}
+
+/// Matches a brace pattern containing `'/'` against `rel` (with leaf starting at `leaf`),
+/// stripping trailing `'/'` (`dir_only`), leading `'/'`, and computing `anchored` per variant.
+/// Uses `g`'s parse-time variant cache only while `g.brace_variants.len() > 0 && g.brace_pattern == g.pattern`;
+/// otherwise expands `pat` (field-wise `Glob` literals constructed outside this package, or after an
+/// in-place `pattern` mutation).
+priv fn glob_match_braces(
+    g: Glob, pat: str, outer_dir_only: bool, rel: [u8], leaf: u64, kind: EntryKind, case_mode: CaseMode,
+) -> bool {
+    if g.brace_variants.len() > 0u64 && g.brace_pattern == g.pattern {
+        return glob_match_braces_variants(g.brace_variants.view_of(), outer_dir_only, rel, leaf, kind, case_mode)
+    }
+    let expanded: Vec<str> = expand_braces(pat)
+    glob_match_braces_variants(expanded.view_of(), outer_dir_only, rel, leaf, kind, case_mode)
+}
+
+@overflow(wrap)
+priv fn glob_match_braces_variants(
+    variants: [str], outer_dir_only: bool, rel: [u8], leaf: u64, kind: EntryKind, case_mode: CaseMode,
+) -> bool {
+    for i in 0..variants.len() {
+        let v: str = variants[i]
+        let lo: u64 = 0u64
+        let hi: u64 = v.len
+        let dir_only: bool = outer_dir_only
+        if !outer_dir_only && hi > lo && v.byte(hi - 1u64) == '/' {
+            dir_only = true
+            hi = hi - 1u64
+        }
+        if dir_only && !(kind is EntryKind.Dir) { continue }
+        let lead: bool = hi > lo && v.byte(lo) == '/'
+        if lead { lo = lo + 1u64 }
+        if hi <= lo || trailing_bs_odd(v, lo, hi) { continue }
+        let anchored: bool = lead || has_byte_range(v, lo, hi, 47u8)
+        let start: u64 = if anchored { 0u64 } else { leaf }
+        if glob_at_plain(v[lo..hi], 0u64, rel, start, case_mode) { return true }
+    }
+    false
+}
+
+/// Fast single-segment matcher: checks literal trailing bytes in a single backward loop
+/// (resolving `*suffix` with zero pre-scan) and literal leading bytes before falling back to
+/// `seg_match`. Under `CaseMode.Insensitive` the literal scan is meaningless, so it goes straight to the
+/// class-aware matcher, which folds literals and widens ranges without touching the pattern.
+@inline
+priv fn leaf_seg_fast(pat: [u8], ps: u64, pe: u64, text: [u8], ts: u64, te: u64, case_mode: CaseMode) -> bool {
+    leaf_seg_fast_impl(pat, ps, pe, text, ts, te, case_mode, false)
+}
+
+@overflow(wrap)
+priv fn leaf_seg_fast_impl(
+    pat: [u8], ps: u64, pe: u64, text: [u8], ts: u64, te: u64, case_mode: CaseMode, allow_slash: bool,
+) -> bool {
+    if case_mode is CaseMode.Insensitive { return seg_match_impl(pat, ps, pe, text, ts, te, CaseMode.Insensitive, allow_slash) }
+    let plen: u64 = pe - ps
+    let tlen: u64 = te - ts
+    if plen == 0u64 { return tlen == 0u64 }
+    let first: u8 = pat[ps]
+    if first == 42u8 {
+        let s: u64 = ps + 1u64
+        while s < pe && pat[s] == 42u8 { s = s + 1u64 }
+        if s >= pe { return true }
+        let pi2: u64 = pe
+        let ti2: u64 = te
+        while pi2 > s {
+            let pb: u8 = pat[pi2 - 1u64]
+            if pb == 92u8 {
+                return seg_match_impl(pat, ps, pe, text, ts, te, CaseMode.Sensitive, allow_slash)
+            }
+            if pb == 42u8 || pb == 63u8 || pb == 91u8 || pb == 93u8 {
+                return seg_match_impl(pat, ps, pi2, text, ts, ti2, CaseMode.Sensitive, allow_slash)
+            }
+            if ti2 <= ts || text[ti2 - 1u64] != pb { return false }
+            pi2 = pi2 - 1u64
+            ti2 = ti2 - 1u64
+        }
+        return true
+    }
+    if first != 63u8 && first != 91u8 && first != 92u8 {
+        if tlen == 0u64 || text[ts] != first { return false }
+    }
+    let last: u8 = pat[pe - 1u64]
+    if last != 42u8 && last != 63u8 && last != 93u8 && last != 92u8 {
+        if tlen == 0u64 || text[te - 1u64] != last { return false }
+    }
+    seg_match_impl(pat, ps, pe, text, ts, te, CaseMode.Sensitive, allow_slash)
+}
+
+/// Strips zero or more leading `**/` segments from `pat`, returning the starting byte offset.
+@inline
+@overflow(wrap)
+priv fn strip_globstar_prefix(pat: str) -> u64 {
+    let off: u64 = 0u64
+    while off + 3u64 <= pat.len
+        && pat.byte(off) == 42u8
+        && pat.byte(off + 1u64) == 42u8
+        && pat.byte(off + 2u64) == '/' {
+        off = off + 3u64
+    }
+    off
+}
+
+/// Brace-free path matcher shared by `glob_at` and pre-expanded `Ignore` rules. Matching walks
+/// path segments: one `*` never crosses a slash, and a `**` segment absorbs zero or more whole
+/// segments, so `**/x` matches `x` at the root and `a/**/b` matches `a/b`.
+@overflow(wrap)
+priv fn glob_at_plain(pat: [u8], pi: u64, text: [u8], ti: u64, case_mode: CaseMode) -> bool {
+    let fold: bool = case_mode is CaseMode.Insensitive
+    let ps: u64 = pi
+    let ts: u64 = ti
+    let pn: u64 = pat.len
+    let tn: u64 = text.len
+    if !fold && ps < pn {
+        let fb: u8 = pat[ps]
+        if fb != 42u8 && fb != 63u8 && fb != 91u8 && fb != 92u8 && fb != 47u8 {
+            if ts >= tn || text[ts] != fb { return false }
+        }
+        let lb: u8 = pat[pn - 1u64]
+        if lb != 42u8 && lb != 63u8 && lb != 93u8 && lb != 92u8 && lb != 47u8 {
+            if ts >= tn || text[tn - 1u64] != lb { return false }
+        }
+    }
+    if ps + 3u64 <= pn && pat[ps] == 42u8 && pat[ps + 1u64] == 42u8 && pat[ps + 2u64] == 47u8 {
+        let gs: u64 = ps + 3u64
+        while gs + 3u64 <= pn && pat[gs] == 42u8 && pat[gs + 1u64] == 42u8 && pat[gs + 2u64] == 47u8 {
+            gs = gs + 3u64
+        }
+        if !has_byte_range(pat, gs, pn, 47u8) {
+            let leaf: u64 = leaf_start_bytes(text, ts)
+            if !fold {
+                return leaf_seg_fast(pat, gs, pn, text, leaf, tn, CaseMode.Sensitive)
+            }
+            return seg_match(pat, gs, pn, text, leaf, tn, CaseMode.Insensitive)
+        }
+        if pn >= gs + 4u64 && pat[pn - 3u64] == 47u8 && pat[pn - 2u64] == 42u8 && pat[pn - 1u64] == 42u8
+            && pat[gs] != 47u8 && pat[pn - 4u64] != 47u8 && is_path_lit_range(pat, gs, pn - 3u64) {
+            let leaf: u64 = leaf_start_bytes(text, ts)
+            return leaf > ts && has_seg_seq_in(.Posix, text, ts, leaf - 1u64, pat, gs, pn - 3u64 - gs, pat[pn - 4u64], case_mode)
+        }
+    }
+    let star_pat: u64 = pn + 1u64
+    let star_text: u64 = 0u64
+    loop {
+        let pe: u64 = pat_seg_end(pat, ps)
+        let te: u64 = seg_end_bytes(text, ts)
+        let seg_pe: u64 = if pe < pn && trailing_bs_odd(pat, ps, pe) { pe - 1u64 } else { pe }
+        let globstar: bool = pe - ps == 2u64 && pat[ps] == 42u8 && pat[ps + 1u64] == 42u8
+        if ps >= pn {
+            if ts >= tn { return true }
+        } else if globstar {
+            if pe >= pn { return true }
+            star_pat = pe + 1u64
+            star_text = ts
+            ps = star_pat
+            continue
+        } else if (pe >= pn) == (te >= tn) && (if !fold { leaf_seg_fast(pat, ps, seg_pe, text, ts, te, CaseMode.Sensitive) } else { seg_match(pat, ps, seg_pe, text, ts, te, CaseMode.Insensitive) }) {
+            if pe >= pn && te >= tn { return true }
+            if pe < pn && te < tn {
+                ps = pe + 1u64
+                ts = te + 1u64
+                continue
+            }
+        }
+        if star_pat > pn { return false }
+        let se: u64 = seg_end_bytes(text, star_text)
+        if se >= tn { return false }
+        star_text = se + 1u64
+        ps = star_pat
+        ts = star_text
+    }
+}
+
+/// Whether anchored ancestor rule `pat` matches `"$prefix/$rel"` over raw OS byte slices.
+/// One-shot wrapper around [[match_ancestor_anchored_into]] for callers without a reusable
+/// buffer. `CaseMode.Insensitive` mirrors `--ignore-file-case-insensitive`: the prefix, the
+/// joined path and every literal fold ASCII case, while the pattern keeps its exact bytes (classes
+/// and ranges included).
+@overflow(wrap)
+priv fn match_ancestor_anchored(pat: [u8], prefix: [u8], rel: [u8], case_mode: CaseMode) -> bool {
+    let joined: std.bytes.Bytes = std.bytes.Bytes.new()
+    match_ancestor_anchored_into(pat, prefix, rel, case_mode, mut joined)
+}
+
+/// `match_ancestor_anchored` rejecting non-matching first segments before writing the joined
+/// `"$prefix/$rel"` bytes into caller-owned `joined`, which keeps its capacity across calls so
+/// rule scans allocate at most once.
+@overflow(wrap)
+priv fn match_ancestor_anchored_into(
+    pat: [u8], prefix: [u8], rel: [u8], case_mode: CaseMode, mut joined: std.bytes.Bytes,
+) -> bool {
+    let pe: u64 = pat_seg_end(pat, 0u64)
+    let is_gs: bool = pe == 2u64 && pat[0u64] == 42u8 && pat[1u64] == 42u8
+    if !is_gs {
+        if pe >= pat.len { return false }
+        let seg_pe: u64 = if trailing_bs_odd(pat, 0u64, pe) { pe - 1u64 } else { pe }
+        let pre_end: u64 = seg_end_bytes(prefix, 0u64)
+        if !leaf_seg_fast(pat, 0u64, seg_pe, prefix, 0u64, pre_end, case_mode) { return false }
+    }
+    let need: u64 = prefix.len + 1u64 + rel.len
+    joined.clear()
+    if joined.cap() < need {
+        let cap: u64 = if need > 256u64 { need } else { 256u64 }
+        joined.reserve(cap)
+    }
+    joined.push_bytes(prefix)
+    joined.push_byte(47u8)
+    joined.push_bytes(rel)
+    glob_at_plain(pat, 0u64, joined.view_of(), 0u64, case_mode)
+}
+
+/// Expands balanced unescaped `{a,b,c}` brace groups (including nested groups, skipping `\`
+/// escapes and `[...]` classes), capping output at `MAX_BRACE_VARIANTS` variants and
+/// `MAX_BRACE_BYTES` total bytes. Empty
+/// alternatives inside `{...}` are omitted to match `ripgrep`/`globset`; `{}` and unclosed `{`
+/// stay literal.
+priv fn expand_braces(pat: str) -> Vec<str> {
+    if !has_byte_from(pat, 0u64, 123u8) { return [pat.clone()] }
+    let cur: Vec<str> = [pat.clone()]
+    let cur_bytes: u64 = pat.len
+    let pass: u64 = 0u64
+    while pass < MAX_BRACE_PASSES {
+        pass = pass + 1u64
+        let next: Vec<str> = Vec.new()
+        let next_bytes: u64 = 0u64
+        let left_bytes: u64 = cur_bytes
+        let expanded: bool = false
+        let capped: bool = false
+        let may_have_more: bool = false
+        let n: u64 = cur.len()
+        for idx in 0..n {
+            let item: str = cur[idx]
+            left_bytes = left_bytes - item.len
+            if capped {
+                next.push(item.clone())
+                next_bytes = next_bytes + item.len
+                continue
+            }
+            match find_brace_group(item) {
+                .None => {
+                    next.push(item.clone())
+                    next_bytes = next_bytes + item.len
+                },
+                .Some(span) => {
+                    let (open, close) = span
+                    let alts: Vec<str> = split_brace_alts(item, open + 1u64, close)
+                    let rem: u64 = n - idx - 1u64
+                    let frame: u64 = open + (item.len - close - 1u64)
+                    let grow: u64 = 0u64
+                    for a in 0..alts.len() { grow = grow + frame + alts[a].len }
+                    if alts.len() == 0 || next.len() + alts.len() + rem > MAX_BRACE_VARIANTS
+                        || next_bytes + grow + left_bytes > MAX_BRACE_BYTES {
+                        if alts.len() > 0 { capped = true }
+                        next.push(item.clone())
+                        next_bytes = next_bytes + item.len
+                    } else {
+                        next_bytes = next_bytes + grow
+                        let prefix: str = item[0..open]
+                        let suffix: str = item[close + 1u64..item.len]
+                        if !may_have_more && (has_byte_from(prefix, 0u64, 123u8) || has_byte_from(suffix, 0u64, 123u8)) {
+                            may_have_more = true
+                        }
+                        for a in 0..alts.len() {
+                            let alt: str = alts[a]
+                            if !may_have_more && has_byte_from(alt, 0u64, 123u8) { may_have_more = true }
+                            let blen: u64 = prefix.len + alt.len + suffix.len
+                            let built: str = if blen <= 23u64 { "" } else { std.text.with_capacity(blen) }
+                            built.push(prefix)
+                            built.push(alt)
+                            built.push(suffix)
+                            next.push(built)
+                        }
+                        expanded = true
+                    }
+                },
+            }
+        }
+        cur = next
+        cur_bytes = next_bytes
+        if !expanded || capped || !may_have_more { break }
+    }
+    cur
+}
+
+/// Whether `s[lo..hi]` contains byte `needle`.
+@inline
+@overflow(wrap)
+priv fn has_byte_range(s: [u8], lo: u64, hi: u64, needle: u8) -> bool {
+    if lo >= hi || hi > s.len { return false }
+    if hi - lo <= 24u64 {
+        for i in lo..hi { if s[i] == needle { return true } }
+        return false
+    }
+    std.bytes.find_byte(s, lo, hi, needle) < hi
+}
+
+/// Whether `s[from..]` contains byte `needle`.
+@inline
+priv fn has_byte_from(s: [u8], from: u64, needle: u8) -> bool {
+    has_byte_range(s, from, s.len, needle)
+}
+
+/// Zero-false-positive nibble LUT matching `*`, `/`, `?`, `[`, `\`, `{`, `}`.
+priv const BRACE_META_LO: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 4u8, 8u8, 16u8, 0u8, 2u8]
+priv const BRACE_META_HI: [u8; 16] = [0u8, 0u8, 3u8, 2u8, 0u8, 12u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+
+@overflow(wrap)
+priv fn ext_brace_budget_ok(pb: [u8], open: u64, alo: u64, body_hi: u64) -> bool {
+    let alts: u64 = 0u64; let bytes: u64 = 0u64; let st: u64 = alo; let j: u64 = alo
+    while j <= body_hi {
+        if j == body_hi || pb[j] == 44u8 {
+            let alen: u64 = j - st
+            if alen > 0u64 {
+                alts += 1u64
+                if alts > MAX_BRACE_VARIANTS || open > MAX_BRACE_BYTES || alen > MAX_BRACE_BYTES - open || bytes > MAX_BRACE_BYTES - open - alen { return false }
+                bytes += open + alen
+            }
+            st = j + 1u64
+        }
+        j += 1u64
+    }
+    alts > 0u64
+}
+
+/// Zero-allocation matcher for literal suffix brace lists `*+<lit>{a,b,...}`:
+/// validates metacharacters via nibble-LUT SIMD and scans candidate alternatives by trailing byte.
+@overflow(wrap)
+priv fn try_ext_brace_match(pat: str, pi: u64, text: [u8], ti: u64, case_mode: CaseMode, text_is_leaf: bool) -> Option<bool> {
+    let pb: [u8] = pat; let pn: u64 = pb.len
+    if pn < pi + 4u64 || pb[pi] != 42u8 || pb[pn - 1u64] != 125u8 { return .None }
+    let s: u64 = pi + 1u64; let body_hi: u64 = pn - 1u64
+    while s < pn && pb[s] == 42u8 { s += 1u64 }
+    let open: u64 = std.bytes.find_stop_nibble(pb, s, body_hi, BRACE_META_LO, BRACE_META_HI)
+    if open >= body_hi || pb[open] != 123u8 { return .None }
+    let alo: u64 = open + 1u64
+    if alo >= body_hi || std.bytes.find_stop_nibble(pb, alo, body_hi, BRACE_META_LO, BRACE_META_HI) < body_hi { return .None }
+    // At most `(body_len + 1) / 2` non-empty alts; `256 * 250 + 512 = 64,512 <= MAX_BRACE_BYTES`.
+    let budget_ok: bool = ((body_hi - alo + 1u64) >> 1u64) <= MAX_BRACE_VARIANTS && open <= 250u64
+    if !budget_ok && !ext_brace_budget_ok(pb, open, alo, body_hi) { return .None }
+    let pre_len: u64 = open - s; let tlen: u64 = text.len - ti; let fold: bool = case_mode is CaseMode.Insensitive
+    if tlen > pre_len && text[text.len - 1u64] != 44u8 {
+        let last: u8 = text[text.len - 1u64]; let pos: u64 = alo
+        while pos < body_hi {
+            let hit: u64 = find_byte_ci(pb, pos, body_hi, last, fold)
+            if hit >= body_hi { break }
+            let end: u64 = hit + 1u64
+            if end == body_hi || pb[end] == 44u8 {
+                let st: u64 = hit
+                while st > alo && pb[st - 1u64] != 44u8 { st -= 1u64 }
+                let alen: u64 = end - st; let need: u64 = pre_len + alen
+                if tlen >= need {
+                    let matched: bool = if !fold {
+                        (alen == 1u64 || std.bytes.eq(pb[st..end], text[text.len - alen..text.len]))
+                            && (pre_len == 0u64 || (if pre_len == 1u64 { pb[s] == text[text.len - need] }
+                                else { std.bytes.eq(pb[s..open], text[text.len - need..text.len - alen]) }))
+                    } else { bytes_eq_ci(pb, st, text, text.len - alen, alen) && bytes_eq_ci(pb, s, text, text.len - need, pre_len) }
+                    if matched { return .Some(text_is_leaf || !has_byte_from(text, ti, 47u8)) }
+                }
+            }
+            pos = end
+        }
+    }
+    if budget_ok && !(for k in alo..body_hi { if pb[k] != 44u8 { break true } } else { false }) { return .None }
+    .Some(false)
+}
+
+/// Exact byte-range equality for pre-bounds-checked subranges `a[ai..ai+len]` and `b[bi..bi+len]`.
+@inline
+@overflow(wrap)
+priv fn bytes_eq_exact(a: str, ai: u64, b: [u8], bi: u64, len: u64) -> bool {
+    if len == 0u64 { return true }
+    if a.byte(ai) != b[bi] || a.byte(ai + len - 1u64) != b[bi + len - 1u64] {
+        return false
+    }
+    if len <= 2u64 { return true }
+    let ab: [u8] = a
+    std.bytes.eq(ab[ai..ai + len], b[bi..bi + len])
+}
+
+@overflow(wrap)
+priv fn bytes_eq_ci(a: [u8], ai: u64, b: [u8], bi: u64, len: u64) -> bool {
+    if len >= 16u64 {
+        let i: u64 = 0u64; let lim: u64 = len - 16u64
+        loop {
+            let va: simd<u8, 16> = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(a, ai + i))
+            let vb: simd<u8, 16> = std.simd.u8x16.to_ascii_lower(std.simd.u8x16.load(b, bi + i))
+            if (va != vb).bitmask() != 0u32 { return false }
+            if i == lim { return true }
+            i = if i + 16u64 <= lim { i + 16u64 } else { lim }
+        }
+    }
+    for i in 0u64..len { if !byte_eq(b[bi + i], a[ai + i], CaseMode.Insensitive) { return false } }
+    true
+}
+
+/// Finds the first balanced unescaped `{...}` outside `[...]` that has at least one non-empty
+/// top-level alternative.
+priv fn find_brace_group(s: str) -> Option<(u64, u64)> {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == '\\' {
+            i = if i + 2u64 <= s.len { i + 2u64 } else { s.len }
+            continue
+        }
+        if b == '[' {
+            i = skip_class(s, i, s.len)
+            continue
+        }
+        if b == '{' {
+            let depth: u64 = 1u64
+            let j: u64 = i + 1u64
+            let seg_lo: u64 = j
+            let non_empty: bool = false
+            while j < s.len && depth > 0 {
+                let c: u8 = s.byte(j)
+                if c == '\\' {
+                    j = if j + 2u64 <= s.len { j + 2u64 } else { s.len }
+                    continue
+                }
+                if c == '[' {
+                    j = skip_class(s, j, s.len)
+                    continue
+                }
+                if c == '{' {
+                    depth = depth + 1u64
+                } else if c == '}' {
+                    depth = depth - 1u64
+                    if depth == 0 {
+                        if j > seg_lo { non_empty = true }
+                        if non_empty { return .Some((i, j)) }
+                        break
+                    }
+                } else if c == 44u8 && depth == 1u64 {
+                    if j > seg_lo { non_empty = true }
+                    seg_lo = j + 1u64
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+/// Splits `s[lo..hi]` on top-level unescaped `,` (respecting nested `{...}` and `[...]`),
+/// dropping empty alternatives to match `ripgrep`/`globset`.
+priv fn split_brace_alts(s: str, lo: u64, hi: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let depth: u64 = 0u64
+    let start: u64 = lo
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = s.byte(i)
+        if b == '\\' {
+            i = if i + 2u64 <= hi { i + 2u64 } else { hi }
+            continue
+        }
+        if b == '[' {
+            i = skip_class(s, i, hi)
+            continue
+        }
+        if b == '{' {
+            depth = depth + 1u64
+        } else if b == '}' && depth > 0 {
+            depth = depth - 1u64
+        } else if b == 44u8 && depth == 0 {
+            if i > start { out.push(s[start..i].clone()) }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if hi > start { out.push(s[start..hi].clone()) }
+    out
+}

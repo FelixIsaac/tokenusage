@@ -1,0 +1,379 @@
+/// Ignore-file loading, UTF-8 decoding, brace expansion, and rule insertion for `ignore.blood`.
+namespace walk
+
+priv fn Ignore.push_base_bytes(mut ig: Ignore, base: [u8], is_anc: bool) -> u64 {
+    let id: u64 = ig.bases.len()
+    ig.snaps.push(FilterSnap {
+        at_rule: ig.rules.len(),
+        exact_b0: ig.exact_b0, exact_b1: ig.exact_b1, ext_b0: ig.ext_b0, ext_b1: ig.ext_b1,
+        max_ext_score: ig.max_ext_score, max_gen_score: ig.max_gen_score, max_tier: ig.max_tier,
+    })
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len)
+    b.push_bytes(base)
+    ig.bases.push(b)
+    ig.is_ancestor.push(is_anc)
+    id
+}
+
+/// Adds the rules in `text`, each relative to `base` (`""` at the root). A line that is empty, a
+/// `#` comment, or only a `!`, `/` or `!/` is skipped without reading past its end.
+pub fn Ignore.add(mut ig: Ignore, base: str, text: str) {
+    ig.add_tiered(base, BaseKind.UnderRoot, text, Tier.Gitignore)
+}
+
+/// Byte length of an optional leading UTF-8 BOM (`0xEF 0xBB 0xBF`).
+@inline
+priv fn bom_len(data: [u8]) -> u64 {
+    if data.len >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+}
+
+/// Most brace-expanded variants one ignore file may add to its rules.
+priv const MAX_BRACE_FILE_VARIANTS: u64 = 65_536
+
+/// What brace expansion may still add for one ignore file. A line past it stays one literal rule,
+/// as a group past `MAX_BRACE_VARIANTS` or `MAX_BRACE_BYTES` does, so a `MAX_IGNORE_FILE_BYTES`
+/// file adds at most `MAX_BRACE_FILE_VARIANTS` expanded rules and its own size again in expanded
+/// bytes, never `MAX_BRACE_VARIANTS` times either.
+@derive(Copy)
+priv struct BraceBudget { priv variants: u64, priv bytes: u64 }
+
+priv fn BraceBudget.file() -> BraceBudget {
+    BraceBudget { variants: MAX_BRACE_FILE_VARIANTS, bytes: MAX_IGNORE_FILE_BYTES }
+}
+
+/// Charges `variants` expanded rules holding `bytes` to `budget`, or returns `false` (charging
+/// nothing) when they do not fit.
+priv fn BraceBudget.take(mut budget: BraceBudget, variants: u64, bytes: u64) -> bool {
+    if variants > budget.variants || bytes > budget.bytes { return false }
+    budget.variants = budget.variants - variants
+    budget.bytes = budget.bytes - bytes
+    true
+}
+
+/// Adds `text` rules at explicit `kind` (`UnderRoot` or `Ancestor`) and precedence `tier`,
+/// stripping an optional leading UTF-8 BOM on line 1, an optional trailing `\r`, and unescaped
+/// trailing ASCII spaces (`' '`) per `gitignore(5)` (preserving `\ `-escaped spaces and trailing
+/// `\t`), and pre-expanding `{a,b}` braces once up to `MAX_BRACE_VARIANTS` per line and
+/// `BraceBudget.file` per call.
+@overflow(wrap)
+pub fn Ignore.add_tiered_bytes(mut ig: Ignore, base: [u8], kind: BaseKind, text: str, tier: Tier) {
+    let is_anc: bool = kind is BaseKind.Ancestor
+    let id: u64 = ig.push_base_bytes(base, is_anc)
+    let rank: u8 = tier_rank(tier)
+    let budget: BraceBudget = BraceBudget.file()
+    let lo: u64 = bom_len(text)
+    let n: u64 = text.len
+    let bytes: [u8] = text
+    while lo < n {
+        let hi: u64 = std.bytes.find_byte(bytes, lo, n, '\n')
+        if hi > lo { ig.add_line_range(id, is_anc, text, lo, hi, rank, mut budget) }
+        lo = hi + 1u64
+    }
+}
+
+pub fn Ignore.add_tiered(mut ig: Ignore, base: str, kind: BaseKind, text: str, tier: Tier) {
+    ig.add_tiered_bytes(base, kind, text, tier)
+}
+
+/// Decodes raw bytes as UTF-8, returning `None` on any invalid sequence.
+priv fn decode_utf8_line(line: [u8]) -> Option<str> {
+    try { Option.Some(std.bytes.to_str(line)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+/// Returns the trimmed end offset in `src[start..raw_end]`, stripping a single trailing `\r` and
+/// any unescaped trailing ASCII spaces (`' '`) per Git `gitignore(5)`.
+@overflow(wrap)
+priv fn trim_ignore_end_bytes(src: [u8], start: u64, raw_end: u64) -> u64 {
+    let end: u64 = raw_end
+    if end > start && src[end - 1u64] == 13u8 { end = end - 1u64 }
+    while end > start && src[end - 1u64] == 32u8 {
+        if trailing_bs_odd(src, start, end - 1u64) { break }
+        end = end - 1u64
+    }
+    end
+}
+
+@overflow(wrap)
+priv fn Ignore.add_raw_line_range(mut ig: Ignore, base_id: u64, is_anc: bool, src: [u8], start: u64, raw_end: u64, rank: u8) {
+    let end: u64 = trim_ignore_end_bytes(src, start, raw_end)
+    if end <= start || src[start] == 35u8 { return }
+    let lo: u64 = start
+    let hi: u64 = end
+    let negated: bool = src[lo] == 33u8
+    if negated { lo = lo + 1u64 }
+    let dir_only: bool = false
+    if hi > lo && src[hi - 1u64] == 47u8 {
+        dir_only = true
+        hi = hi - 1u64
+    }
+    let lead: bool = hi > lo && src[lo] == 47u8
+    if lead { lo = lo + 1u64 }
+    if hi <= lo || trailing_bs_odd(src, lo, hi) { return }
+    let anchored: bool = lead || has_byte_range(src, lo, hi, 47u8)
+    let seq: u64 = ig.rules.len() + ig.raw_rules.len() + 1u64
+    let score: u64 = (rank.to_u64() << 56u64) | seq
+    let pat: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hi - lo)
+    pat.push_bytes(src[lo..hi])
+    if rank > ig.max_tier { ig.max_tier = rank }
+    ig.raw_rules.push(RawRule {
+        base: base_id, pattern: pat, negated, dir_only, anchored, score,
+        is_anc, is_git: rank == 1u8 || rank == 2u8,
+    })
+}
+
+/// Decodes raw ignore-file bytes line-by-line under raw OS byte directory `base`, stripping an
+/// optional leading UTF-8 BOM on line 1. Valid UTF-8 lines are parsed via `add_line_range` (with
+/// brace expansion); lines containing invalid UTF-8 sequences are stored as raw-byte rules via
+/// `add_raw_line_range` rather than skipped.
+@overflow(wrap)
+pub fn Ignore.add_bytes_tiered_raw(mut ig: Ignore, base: [u8], kind: BaseKind, data: [u8], tier: Tier) {
+    let whole_ok: bool = try { ig.add_tiered_bytes(base, kind, std.bytes.to_str(data)?, tier); true } catch { std.Malformed { .. } => false }
+    if whole_ok { return }
+    let is_anc: bool = kind is BaseKind.Ancestor
+    let id: u64 = ig.push_base_bytes(base, is_anc)
+    let rank: u8 = tier_rank(tier)
+    let budget: BraceBudget = BraceBudget.file()
+    let lo: u64 = bom_len(data)
+    while lo < data.len {
+        let hi: u64 = std.bytes.find_byte(data, lo, data.len, 10u8)
+        if hi > lo {
+            if decode_utf8_line(data[lo..hi]) is .Some(line) {
+                ig.add_line_range(id, is_anc, line, 0u64, line.len, rank, mut budget)
+            } else {
+                ig.add_raw_line_range(id, is_anc, data, lo, hi, rank)
+            }
+        }
+        if hi >= data.len { break }
+        lo = hi + 1u64
+    }
+}
+
+/// Decodes raw ignore-file bytes line-by-line under UTF-8 directory `base`, delegating to
+/// `Ignore.add_bytes_tiered_raw` so valid UTF-8 lines become standard rules and lines containing
+/// invalid UTF-8 sequences are preserved as raw-byte rules instead of dropping the rest of the file.
+pub fn Ignore.add_bytes_tiered(mut ig: Ignore, base: str, kind: BaseKind, data: [u8], tier: Tier) {
+    ig.add_bytes_tiered_raw(base, kind, data, tier)
+}
+
+/// Normalizes one brace-expanded ignore variant: strips a single trailing `'/'` (`dir_only`) when
+/// the outer rule did not already end in `'/'`, strips a single leading `'/'` (`anchored`) when
+/// the outer rule did not already start with `'/'`, skips empty or dangling-backslash variants,
+/// and computes `anchored` per variant before indexing into `ig`.
+@overflow(wrap)
+priv fn Ignore.push_brace_variant(
+    mut ig: Ignore,
+    base_id: u64,
+    is_anc: bool,
+    move raw: str,
+    negated: bool,
+    outer_dir_only: bool,
+    outer_lead: bool,
+    rank: u8,
+) {
+    let lo: u64 = 0u64
+    let hi: u64 = raw.len
+    let dir_only: bool = outer_dir_only
+    if !outer_dir_only && hi > lo && raw.byte(hi - 1u64) == '/' {
+        dir_only = true
+        hi = hi - 1u64
+    }
+    let lead: bool = outer_lead
+    if !outer_lead && hi > lo && raw.byte(lo) == '/' {
+        lead = true
+        lo = lo + 1u64
+    }
+    if hi <= lo || trailing_bs_odd(raw, lo, hi) { return }
+    let anchored: bool = lead || has_byte_range(raw, lo, hi, 47u8)
+    let pat: str = if lo == 0u64 && hi == raw.len { move raw } else { raw[lo..hi].clone() }
+    ig.push_rule(base_id, is_anc, move pat, negated, dir_only, anchored, rank)
+}
+
+/// Fast zero-`Vec` emitter for a single flat unescaped `{a,b,c}` brace group (`*.{c,h}`, `{a,b}`).
+/// Returns `true` when handled directly, or `false` to fall back to `expand_braces` (also when
+/// the expansion would pass `MAX_BRACE_BYTES` or what is left of `budget`).
+@overflow(wrap)
+priv fn Ignore.try_push_flat_brace(
+    mut ig: Ignore,
+    base_id: u64,
+    is_anc: bool,
+    src: str,
+    lo: u64,
+    hi: u64,
+    negated: bool,
+    dir_only: bool,
+    outer_lead: bool,
+    rank: u8,
+    mut budget: BraceBudget,
+) -> bool {
+    let open: u64 = hi
+    let close: u64 = hi
+    let alts: u64 = 0u64
+    let seg_lo: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = src.byte(i)
+        if b == '\\' || b == '[' { return false }
+        if b == '{' {
+            if open < hi { return false }
+            open = i
+            seg_lo = i + 1u64
+        } else if b == '}' {
+            if open == hi || close < hi { return false }
+            if i > seg_lo { alts = alts + 1u64 }
+            close = i
+        } else if b == 44u8 && open < hi && close == hi {
+            if i > seg_lo { alts = alts + 1u64 }
+            seg_lo = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if close >= hi || alts == 0u64 || alts > MAX_BRACE_VARIANTS { return false }
+    let pre_len: u64 = open - lo
+    let suf_lo: u64 = close + 1u64
+    let suf_len: u64 = hi - suf_lo
+    // Each variant repeats the prefix and suffix; the alternatives (and their commas) appear once.
+    let grow: u64 = alts * (pre_len + suf_len) + (close - open - 1u64)
+    if grow > MAX_BRACE_BYTES || !budget.take(alts, grow) { return false }
+    let alo: u64 = open + 1u64
+    let k: u64 = alo
+    while k <= close {
+        if k == close || src.byte(k) == 44u8 {
+            let alen: u64 = k - alo
+            if alen > 0u64 {
+                let built: str = if pre_len == 0u64 && suf_len == 0u64 {
+                    src[alo..k].clone()
+                } else if suf_len == 0u64 {
+                    std.text.concat(src[lo..open], src[alo..k])
+                } else if pre_len == 0u64 {
+                    std.text.concat(src[alo..k], src[suf_lo..hi])
+                } else {
+                    let blen: u64 = pre_len + alen + suf_len
+                    let tmp: str = if blen <= 23u64 { "" } else { std.text.with_capacity(blen) }
+                    tmp.push(src[lo..open])
+                    tmp.push(src[alo..k])
+                    tmp.push(src[suf_lo..hi])
+                    tmp
+                }
+                ig.push_brace_variant(base_id, is_anc, move built, negated, dir_only, outer_lead, rank)
+            }
+            alo = k + 1u64
+        }
+        k = k + 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn Ignore.add_line_range(mut ig: Ignore, base_id: u64, is_anc: bool, src: str, start: u64, raw_end: u64, rank: u8, mut budget: BraceBudget) {
+    let end: u64 = trim_ignore_end_bytes(src, start, raw_end)
+    if end <= start || src.byte(start) == 35u8 { return }
+    let lo: u64 = start
+    let hi: u64 = end
+    let negated: bool = src.byte(lo) == '!'
+    if negated { lo = lo + 1u64 }
+    let dir_only: bool = false
+    if hi > lo && src.byte(hi - 1u64) == '/' {
+        dir_only = true
+        hi = hi - 1u64
+    }
+    let lead: bool = hi > lo && src.byte(lo) == '/'
+    if lead { lo = lo + 1u64 }
+    if hi <= lo || trailing_bs_odd(src, lo, hi) { return }
+    let has_slash: bool = false
+    let has_brace: bool = false
+    let si: u64 = lo
+    while si < hi {
+        let sb: u8 = src.byte(si)
+        if sb == 47u8 { has_slash = true }
+        else if sb == 123u8 { has_brace = true }
+        si = si + 1u64
+    }
+    let anchored: bool = lead || has_slash
+    if !has_brace {
+        ig.push_rule(base_id, is_anc, src[lo..hi].clone(), negated, dir_only, anchored, rank)
+    } else if !ig.try_push_flat_brace(base_id, is_anc, src, lo, hi, negated, dir_only, lead, rank, mut budget) {
+        let variants: Vec<str> = expand_braces(src[lo..hi].clone())
+        let bytes: u64 = 0u64
+        for v in variants { bytes = bytes + v.len }
+        if variants.len() > 1u64 && !budget.take(variants.len(), bytes) {
+            // Over this file's budget: the line stays one literal rule, like a capped group.
+            ig.push_brace_variant(base_id, is_anc, src[lo..hi].clone(), negated, dir_only, lead, rank)
+            return
+        }
+        for i in 0..variants.len() {
+            if variants[i].len > 0u64 {
+                ig.push_brace_variant(base_id, is_anc, variants[i].clone(), negated, dir_only, lead, rank)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn Ignore.push_rule(mut ig: Ignore, base: u64, is_anc: bool, move pattern_in: str, negated: bool, dir_only: bool, anchored: bool, tier: u8) {
+    let pattern: str = pattern_in
+    let idx: u64 = ig.rules.len()
+    let plan: RulePlan = classify_rule(pattern, anchored)
+    let is_file_rule: bool = !dir_only
+    let seq: u64 = idx + ig.raw_rules.len() + 1u64
+    let score: u64 = (tier.to_u64() << 56u64) | seq
+    if tier > ig.max_tier { ig.max_tier = tier }
+    let flags: u8 = 0u8
+    if negated { flags = flags | FLAG_NEGATED }
+    if dir_only { flags = flags | FLAG_DIR_ONLY }
+    if plan.eff_anchored { flags = flags | FLAG_EFF_ANCHORED }
+    if is_anc { flags = flags | FLAG_IS_ANCESTOR }
+    if tier == 1u8 || tier == 2u8 { flags = flags | FLAG_IS_GIT_TIER }
+    if plan.has_first_hint { flags = flags | FLAG_HAS_FIRST_HINT }
+    let empty_base: bool = !is_anc && ig.bases[base].len() == 0u64
+    if empty_base { flags = flags | FLAG_EMPTY_BASE }
+    let hint: u8 = if ig.case_mode is CaseMode.Insensitive { std.text.ascii_lower(plan.hint) } else { plan.hint }
+    let m_klo: u16 = if (ig.case_mode is CaseMode.Insensitive) && (plan.bucket is Bucket.General) && plan.match_kind == MK_LEAF_AFFIX {
+        std.text.ascii_lower((plan.key_off & 0xffu16).to_u8()).to_u16()
+    } else {
+        plan.key_off
+    }
+    let prev: u64 = match plan.bucket {
+        Bucket.Exact => {
+            let klo: u64 = plan.key_off.to_u64()
+            let khi: u64 = klo + plan.key_len.to_u64()
+            if is_file_rule { ig.exact_files = ig.exact_files + 1u64 }
+            let (b0, b1) = bloom_bits(pattern, klo, khi, ig.case_mode)
+            ig.exact_b0 = ig.exact_b0 | b0; ig.exact_b1 = ig.exact_b1 | b1
+            bucket_push_fold(mut ig.exact, pattern, klo, khi, ig.case_mode, idx + 1u64)
+        },
+        Bucket.Ext => {
+            let klo: u64 = plan.key_off.to_u64()
+            let khi: u64 = klo + plan.key_len.to_u64()
+            if is_file_rule { ig.ext_files = ig.ext_files + 1u64 }
+            let (b0, b1) = bloom_bits(pattern, klo, khi, ig.case_mode)
+            ig.ext_b0 = ig.ext_b0 | b0; ig.ext_b1 = ig.ext_b1 | b1
+            if score > ig.max_ext_score { ig.max_ext_score = score }
+            bucket_push_fold(mut ig.ext, pattern, klo, khi, ig.case_mode, idx + 1u64)
+        },
+        Bucket.General => {
+            if is_file_rule { ig.general_files = ig.general_files + 1u64 }
+            if score > ig.max_gen_score { ig.max_gen_score = score }
+            ig.general.push(idx)
+            let i32_idx: u32 = idx.to_u32()
+            let mk: u8 = plan.match_kind
+            if mk == MK_LEAF_PREFIX || mk == MK_LEAF_AFFIX { ig.gen_fb.hints.push(hint); ig.gen_fb.idxs.push(i32_idx) }
+            else if mk == MK_LEAF_SUFFIX { ig.gen_lb.hints.push(hint); ig.gen_lb.idxs.push(i32_idx) }
+            else if mk == MK_PATH_PREFIX && empty_base { ig.gen_pf.hints.push(hint); ig.gen_pf.idxs.push(i32_idx) }
+            else if mk == MK_LEAF_CONTAINS { ig.gen_nc.masks.push(m_klo.to_u32() | (plan.key_len.to_u32() << 16u32)); ig.gen_nc.idxs.push(i32_idx) }
+            else if mk == MK_PATH_CONTAINS && !is_anc { ig.gen_pc.masks.push(m_klo.to_u32() | (plan.key_len.to_u32() << 16u32)); ig.gen_pc.idxs.push(i32_idx) }
+            else { ig.gen_rest.push(i32_idx) }
+            0u64
+        },
+    }
+    ig.rules.push(Rule { base, pattern, negated, dir_only, anchored, tier })
+    ig.prev_rule.push(prev)
+    ig.meta.push(RuleMeta {
+        score, base, flags, match_kind: plan.match_kind, hint, bucket: plan.bucket,
+        key_off: m_klo, key_len: plan.key_len,
+        p_off: plan.p_off, p_len: plan.p_len, s_off: plan.s_off, s_len: plan.s_len,
+    })
+}

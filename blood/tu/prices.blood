@@ -1,0 +1,206 @@
+/// What a request costs. The lookup order and the arithmetic match `PricingTable` in the Rust
+/// version, and the downloaded price lists are read from the same cache files (`TUP1`).
+namespace tu
+
+/// US dollars per million tokens.
+@derive(Copy)
+struct Rates { inp: f64, out: f64, cw: f64, cw1: f64, cr: f64, rs: f64 }
+
+/// Prices for prompts longer than `over` tokens.
+struct Tier { over: u64, base: Rates, fast: Option<Rates>, ultra: Option<Rates> }
+
+/// Older form of [[Tier]]: one step, the same at every speed.
+@derive(Copy)
+struct Long { over: u64, base: Rates }
+
+struct Rate { base: Rates, fast: Option<Rates>, ultra: Option<Rates>, tiers: Vec<Tier>, long: Option<Long> }
+
+struct Prices { exact: Map<str, Rate>, prefixes: Vec<(str, Rate)> }
+
+fn Rate.pick(r: Rate, ev: Ev) -> Rates {
+    let prompt: u64 = ev.inp.to_u64() + ev.cw.to_u64() + ev.cr.to_u64()
+    let fast: bool = (ev.flags & FAST) != 0u8
+    for i: u64 in 0..r.tiers.len() {
+        if prompt > r.tiers[i].over {
+            return if fast { r.tiers[i].fast ?? r.tiers[i].base } else { r.tiers[i].base }
+        }
+    }
+    if r.tiers.len() == 0u64 {
+        if r.long is .Some(l) { if prompt > l.over { return l.base } }
+    }
+    if fast { r.fast ?? r.base } else { r.base }
+}
+
+/// The price of one request, in US dollars.
+fn Rate.cost(r: Rate, ev: Ev) -> f64 {
+    let p: Rates = r.pick(ev)
+    let split: bool = p.rs > 0.0f64
+    let rs: u32 = if !split { 0u32 } else { ev.rs }
+    let out: u32 = if rs > ev.out { 0u32 } else { ev.out - rs }
+    let hour: u32 = if ev.h1 < ev.cw { ev.h1 } else { ev.cw }
+    let m: f64 = 1000000.0f64
+    (ev.inp.to_f64() / m) * p.inp + ((ev.cw - hour).to_f64() / m) * p.cw + (hour.to_f64() / m) * p.cw1
+        + (ev.cr.to_f64() / m) * p.cr + (out.to_f64() / m) * p.out + (rs.to_f64() / m) * p.rs
+}
+
+/// Reads little-endian numbers from a price list and remembers running off its end.
+priv struct Reader { at: u64, short: bool = false }
+
+priv fn Reader.u64(mut r: Reader, d: [u8]) -> u64 {
+    if r.at + 8u64 > d.len { r.short = true; return 0u64 }
+    r.at = r.at + 8u64
+    std.bytes.load_u64_le(d, r.at - 8u64)
+}
+priv fn Reader.f64(mut r: Reader, d: [u8]) -> f64 { std.f64.from_bits(r.u64(d)) }
+priv fn Reader.u8(mut r: Reader, d: [u8]) -> u8 {
+    if r.at >= d.len { r.short = true; return 0u8 }
+    r.at = r.at + 1u64
+    d[r.at - 1u64]
+}
+priv fn Reader.rates(mut r: Reader, d: [u8]) -> Rates {
+    let inp: f64 = r.f64(d)
+    let out: f64 = r.f64(d)
+    let cw: f64 = r.f64(d)
+    let cw1: f64 = r.f64(d)
+    let cr: f64 = r.f64(d)
+    let rs: f64 = r.f64(d)
+    Rates { inp, out, cw, cw1, cr, rs }
+}
+priv fn Reader.maybe(mut r: Reader, d: [u8], on: bool) -> Option<Rates> {
+    if on { let got: Rates = r.rates(d); .Some(got) } else { .None }
+}
+priv fn Reader.maybe_f64(mut r: Reader, d: [u8], other: f64) -> f64 {
+    if r.u8(d) != 0u8 { r.f64(d) } else { other }
+}
+
+/// Adds the prices in a downloaded list; later lists win.
+fn Prices.add_list(mut p: Prices, d: [u8]) {
+    if d.len < 20u64 || !std.bytes.starts_with(d, b"TUP1") { return }
+    let count: u32 = std.bytes.load_u32_le(d, 16u64)
+    let r: Reader = Reader { at: 20u64 }
+    for _i: u32 in 0u32..count {
+        if r.at + 4u64 > d.len { return }
+        let klen: u64 = std.bytes.load_u32_le(d, r.at).to_u64()
+        r.at = r.at + 4u64
+        if r.at + klen > d.len { return }
+        let key: str = try { std.bytes.to_str(d[r.at..(r.at + klen)])? } catch { std.Malformed { .. } => return }
+        r.at = r.at + klen
+        let inp: f64 = r.f64(d)
+        let out: f64 = r.f64(d)
+        let cw: f64 = r.f64(d)
+        let cr: f64 = r.f64(d)
+        let rs: f64 = r.f64(d)
+        let flags: u8 = r.u8(d)
+        let cw1: f64 = if (flags & 1u8) != 0u8 { r.f64(d) } else { cw }
+        let base: Rates = Rates { inp, out, cw, cw1, cr, rs }
+        let fast: Option<Rates> = r.maybe(d, (flags & 2u8) != 0u8)
+        let ultra: Option<Rates> = r.maybe(d, (flags & 4u8) != 0u8)
+        let tiers: Vec<Tier> = []
+        if (flags & 8u8) != 0u8 {
+            let lo: u8 = r.u8(d)
+            let hi: u8 = r.u8(d)
+            for _k: u64 in 0..(lo.to_u64() + hi.to_u64() * 256u64) {
+                let over: u64 = r.u64(d)
+                let tb: Rates = r.rates(d)
+                let tf: u8 = r.u8(d)
+                let f: Option<Rates> = r.maybe(d, (tf & 1u8) != 0u8)
+                let u: Option<Rates> = r.maybe(d, (tf & 2u8) != 0u8)
+                if r.short { return }
+                tiers.push(Tier { over, base: tb, fast: f, ultra: u })
+            }
+        }
+        let long: Option<Long> = .None
+        if (flags & 16u8) != 0u8 {
+            let over: u64 = if r.u8(d) != 0u8 { r.u64(d) } else { 200000u64 }
+            let from: u64 = r.at
+            let linp: f64 = r.maybe_f64(d, inp)
+            let lout: f64 = r.maybe_f64(d, out)
+            let own_cw: bool = r.at < d.len && d[r.at] != 0u8
+            let lcw: f64 = r.maybe_f64(d, cw)
+            let lcr: f64 = r.maybe_f64(d, cr)
+            let lrs: f64 = r.maybe_f64(d, rs)
+            // Five bytes read means all five prices were left out, so there is no step at all.
+            if r.at - from > 5u64 {
+                long = .Some(Long { over, base: Rates { inp: linp, out: lout, cw: lcw, cw1: if own_cw { lcw } else { cw1 }, cr: lcr, rs: lrs } })
+            }
+        }
+        if r.short { return }
+        p.exact.insert(clean_model(key), Rate { base, fast, ultra, tiers: move tiers, long })
+    }
+}
+
+fn Prices.new() -> Prices {
+    let prefixes: Vec<(str, Rate)> = default_prices()
+    prefixes.sort_by(|a: (str, Rate), b: (str, Rate)| -> std.Ordering { b.0.len().cmp(a.0.len()) })
+    Prices { exact: Map.new<str, Rate>(), prefixes: move prefixes }
+}
+
+/// Lower case, without spaces around it, a gateway's prefix or a `[1m]` suffix.
+priv fn clean_model(name: str) -> str {
+    let t: str = name.trim().to_owned()
+    for pre: str in ["f16x/", "svr/", "nov/", "f16/"] {
+        if t.starts_with(pre) { t = t[pre.len()..t.len()].to_owned(); break }
+    }
+    let cut: u64 = std.bytes.find_byte(t, 0u64, t.len(), 91u8)
+    t = t[0u64..cut].to_owned()
+    t.to_ascii_lower()
+}
+
+priv const ENDINGS: [str; 13] = [
+    "-extra-low", "-xhigh", "-high", "-medium", "-low", "-none", "-thinking", "-tiered",
+    "-control", "-orchestrator", "-trial", "-n", "-r",
+]
+
+/// The name a price is listed under when `key` is a variant of it.
+priv fn model_alias(key: str) -> str {
+    let base: str = key.clone()
+    for e: str in ENDINGS {
+        if key.ends_with(e) { base = key[0u64..(key.len() - e.len())].to_owned(); break }
+    }
+    if base == "gemini-3.1-pro" { return "gemini-3.1-pro-preview" }
+    if base == "gemini-3-pro" { return "gemini-3-pro-preview" }
+    if base == "gemini-3-flash" { return "gemini-3-flash-preview" }
+    if base == "grok-proxy" || base == "grok-build" { return "grok-4.5" }
+    if base.ends_with("-build") { return base[0u64..(base.len() - 6u64)].to_owned() }
+    base
+}
+
+/// The entry for `key`, with or without a date such as `-20251101` at its end.
+priv fn Prices.listed(p: Prices, key: str) -> Option<view Rate> {
+    if p.exact.get_view_str(key) is .Some(r) { return .Some(r) }
+    let n: u64 = key.len()
+    if n < 10u64 || key.byte(n - 9u64) != 45u8 { return .None }
+    for i: u64 in (n - 8u64)..n { if key.byte(i) < 48u8 || key.byte(i) > 57u8 { return .None } }
+    p.exact.get_view_str(key[0u64..(n - 9u64)])
+}
+
+priv fn Prices.by_prefix(p: Prices, key: str) -> Option<view Rate> {
+    for i: u64 in 0..p.prefixes.len() {
+        if key.starts_with(p.prefixes[i].0) { return .Some(p.prefixes[i].1) }
+    }
+    .None
+}
+
+/// The price of a model, or `.None` when nobody lists one.
+fn Prices.find(p: Prices, model: str) -> Option<view Rate> {
+    let key: str = clean_model(model)
+    let slash: u64 = match std.bytes.rfind_byte(key, 47u8) { .Some(at) => at + 1u64, .None => 0u64 }
+    let bare: str = key[slash..key.len()].to_owned()
+    if bare == "" || bare == "<synthetic>" || bare == "synthetic" || bare == "opus" || bare == "sonnet"
+        || bare == "haiku" || bare == "fable" { return .None }
+    if p.listed(key) is .Some(r) { return .Some(r) }
+    let other: str = model_alias(key)
+    if p.listed(other) is .Some(r) { return .Some(r) }
+    let bare_other: str = model_alias(bare)
+    if slash > 0u64 {
+        if p.listed(bare) is .Some(r) { return .Some(r) }
+        if p.listed(bare_other) is .Some(r) { return .Some(r) }
+    }
+    if p.by_prefix(key) is .Some(r) { return .Some(r) }
+    if p.by_prefix(other) is .Some(r) { return .Some(r) }
+    if slash > 0u64 {
+        if p.by_prefix(bare) is .Some(r) { return .Some(r) }
+        return p.by_prefix(bare_other)
+    }
+    .None
+}

@@ -1,0 +1,864 @@
+/// Raw-dirent directory backend (`std.os.DirFd` + `std.os.DirCursor`) for `RawWalk` (`bfd`) and
+/// parallel directory walkers (`bgrep`). Shares `pkg/walk`'s pure byte-oriented DFS core
+/// (`walk_step_pure`), `plan_root_ignores`, and `Ignore` engine, while exposing shared raw-dirent
+/// listing (`list_dir_raw`) and parallel hierarchical ignore state (`RootIgnore` / `DirIgnore`).
+namespace walk
+
+priv const RAW_DIRENT_CHUNK: u64 = 131_072u64
+/// The buffer one Darwin `getattrlistbulk` read fills: whole records, as many as the kernel fits.
+priv const RAW_BULK_CHUNK: u64 = 32_768u64
+
+/// Settings for `RawWalk`.
+pub struct RawOptions {
+    pub roots: Vec<std.bytes.Bytes>,
+    pub hidden: bool = false,
+    pub no_ignore: bool = false,
+    pub gitignore: GitIgnorePolicy = GitIgnorePolicy.RepoOnly,
+    pub max_depth: Option<u64> = Option.None,
+    pub excludes: Vec<Glob> = [],
+    pub enter_git: bool = false,
+    pub sorted: bool = true,
+    pub global_ignore: Option<str> = Option.None,
+    /// Which tool's private ignore file this walk reads: `.rgignore` for `bgrep`, `.fdignore`
+    /// for `bfd`. Neither tool reads the other's file, matching `ripgrep` and `fd 10.5.2`.
+    pub tool: ToolIgnore = ToolIgnore.Rgignore,
+    /// Which ignore sources this walk reads (`--no-ignore-dot`, `--no-ignore-global`, ...).
+    pub ignore: IgnoreOptions = IgnoreOptions.default(),
+    /// `rg --one-file-system`: do not descend into a directory whose `st_dev` differs from the
+    /// walk root's. The raw backend reads `st_dev` from the opened descriptor, so every root is
+    /// checked on its own exactly as `rg` documents.
+    pub one_file_system: bool = false,
+}
+
+pub fn RawOptions.new(roots: Vec<std.bytes.Bytes>) -> RawOptions { RawOptions { roots: roots.clone() } }
+
+pub fn RawOptions.from_strs(roots: Vec<str>) -> RawOptions {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(roots.len())
+    for i in 0..roots.len() { raw.push(raw_bytes_from_str(roots[i])) }
+    RawOptions { roots: raw }
+}
+
+/// One entry yielded by `RawWalk`, preserving raw OS path bytes without lossy UTF-8 conversion.
+pub struct RawEntry {
+    pub path: std.bytes.Bytes,
+    pub rel: std.bytes.Bytes,
+    pub name: std.bytes.Bytes,
+    pub kind: std.sys.FileKind,
+    pub depth: u64,
+}
+
+pub struct RawWalk {
+    pub opts: RawOptions,
+    pub ig: Ignore,
+    priv core: WalkCore,
+    pub root_at: u64,
+    pub bad: Option<str>,
+    pub errors: Vec<str>,
+    pub repo: bool,
+}
+
+pub fn RawWalk.new(opts: RawOptions) -> RawWalk {
+    RawWalk {
+        opts: opts.clone(), ig: Ignore.empty(), core: new_walk_core(),
+        root_at: 0u64, bad: Option.None, errors: Vec.new(), repo: false,
+    }
+}
+
+/// Every path the raw walk could not read (or truncated at `MAX_DEPTH`), in encounter order.
+pub fn RawWalk.all_errors(w: RawWalk) -> [str] { w.errors.view_of() }
+
+/// The `st_dev` of the directory open as `fd`, or `None` when `fstat` fails.
+pub fn dir_dev(fd: std.os.DirFd) -> Option<u64> needs { std.os.Libc } {
+    try {
+        let st: std.sys.CStat = fd.borrow().fstat()?
+        Option.Some(std.sys.stat_dev(st))
+    } catch { std.os.Errno { .. } => Option.None }
+}
+
+/// The `st_dev` of the entry at `path` (`0` when it cannot be read), the boundary
+/// `one_file_system` measures every child directory against.
+priv fn root_dev_of(path: [u8]) -> u64 needs { std.os.Libc } {
+    if path.len == 0u64 { return 0u64 }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Result<std.sys.CStat, i32> = try { Result.Ok { value: cwd.fstatat_bytes(path, 0i32)? } } catch { std.os.Errno { code } => Result.Err { error: code } }
+    let _: i32 = std.os.DirFd.into_raw(move cwd)
+    match res { .Ok(st) => std.sys.stat_dev(st), .Err(_) => 0u64 }
+}
+
+/// Packs `s` into a NUL-terminated raw-byte buffer for zero-copy `openat` calls.
+pub fn new_cstr(s: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 1u64)
+    out.push_str(s); out.push_byte(0u8); out
+}
+
+/// Appends raw `leaf` onto a NUL-terminated directory path `parent_cstr` under `flavor`,
+/// returning a NUL-terminated buffer (`'/'` on POSIX; `'\\'` on Windows, skipping the separator
+/// after empty string, bare Windows drive `X:`, or an existing separator).
+priv fn join_path_cstr_in(flavor: std.path.PathFlavor, parent_cstr: std.bytes.Bytes, leaf: [u8]) -> std.bytes.Bytes {
+    let plen: u64 = if parent_cstr.len() > 0u64 { parent_cstr.len() - 1u64 } else { 0u64 }
+    let pview: [u8] = parent_cstr.view_of()[0..plen]
+    let bare_drive: bool = (flavor is std.path.PathFlavor.Windows) && plen == 2u64 && std.text.is_ascii_alpha(pview[0u64]) && pview[1u64] == 58u8
+    let need_sep: bool = plen > 0u64 && !bare_drive && !std.path.is_sep_in(flavor, pview[plen - 1u64])
+    let sep: u8 = match flavor {
+        std.path.PathFlavor.Posix => 47u8,
+        std.path.PathFlavor.Windows => 92u8,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plen + leaf.len + (if need_sep { 2u64 } else { 1u64 }))
+    if plen > 0u64 { out.push_bytes(pview) }
+    if need_sep { out.push_byte(sep) }
+    out.push_bytes(leaf); out.push_byte(0u8); out
+}
+
+/// Appends raw `leaf` onto a NUL-terminated directory path `parent_cstr`, returning a NUL-terminated buffer.
+pub fn join_path_cstr(parent_cstr: std.bytes.Bytes, leaf: [u8]) -> std.bytes.Bytes {
+    join_path_cstr_in(std.path.host_flavor(), parent_cstr, leaf)
+}
+
+/// Fast `root_dir`-relative open below `PATH_MAX`, falling back to `std.os.DirFd.open_path_bytes`,
+/// following symlinks when `follow` is `true`.
+pub fn open_dir_under_opt(root_dir: std.os.DirFd, path_cstr: std.bytes.Bytes, rel_off: u32, follow: bool) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let flen: u64 = if path_cstr.len() > 0u64 { path_cstr.len() - 1u64 } else { 0u64 }
+    let ro: u64 = rel_off.to_u64()
+    if ro >= flen { return root_dir.open_dir_at(".")? }
+    let fast_lim: u64 = if std.os.linux() { 3500u64 } else { 900u64 }
+    if flen - ro < fast_lim {
+        return if follow {
+            root_dir.open_dir_at_in(path_cstr, ro, flen - ro)?
+        } else {
+            root_dir.open_dir_at_nofollow_in(path_cstr, ro, flen - ro)?
+        }
+    }
+    std.os.DirFd.open_path_bytes(path_cstr.view_of()[0..flen], follow)?
+}
+
+/// Fast `root_dir`-relative open below `PATH_MAX`, falling back to `std.os.DirFd.open_path_bytes`.
+pub fn open_dir_under(root_dir: std.os.DirFd, path_cstr: std.bytes.Bytes, rel_off: u32) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    open_dir_under_opt(root_dir, path_cstr, rel_off, false)?
+}
+
+priv fn raw_stat_at(path: [u8], follow: bool) -> std.sys.Stat needs { std.os.Libc } fails { std.sys.IoError } {
+    if path.len == 0u64 { fail std.sys.io_of(std.os.ENOENT, "") }
+    if std.bytes.find_byte(path, 0u64, path.len, 0u8) < path.len { fail std.sys.io_of(std.os.EINVAL, lossy_path_bytes(path)) }
+    let flags: i32 = if follow { 0i32 } else { std.os.AT_SYMLINK_NOFOLLOW }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Result<std.sys.CStat, i32> = try { Result.Ok { value: cwd.fstatat_bytes(path, flags)? } } catch { std.os.Errno { code } => Result.Err { error: code } }
+    let _: i32 = std.os.DirFd.into_raw(move cwd)
+    match res { .Ok(st) => std.sys.stat_meta(st), .Err(code) => fail std.sys.io_of(code, lossy_path_bytes(path)) }
+}
+
+/// Stats an explicit raw-byte root following symlinks (`stat(2)`), matching `walk.root_stat`.
+pub fn raw_root_stat(root: [u8]) -> std.sys.Stat needs { std.os.Libc } fails { std.sys.IoError } { raw_stat_at(root, true)? }
+
+/// Resolves a kernel `RawDirent`'s `FileKind` without `fstatat` when `d_type` is populated,
+/// falling back to `fstatat(AT_SYMLINK_NOFOLLOW)` with caller-reused `st` on `DT_UNKNOWN`.
+@inline
+pub fn resolve_dirent_kind(dir: std.os.DirFd, dent_buf: std.bytes.Bytes, ent: std.os.RawDirent, mut st: std.sys.CStat) -> std.sys.FileKind needs { std.os.Libc } {
+    if ent.dtype == 8u8 { return std.sys.FileKind.File }
+    if ent.dtype == 4u8 { return std.sys.FileKind.Dir }
+    if ent.dtype == 10u8 { return std.sys.FileKind.Symlink }
+    if ent.dtype != 0u8 { return std.sys.FileKind.Other }
+    let ok: bool = try { dir.fstatat_in(dent_buf, ent.name_off, ent.name_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?; true } catch { std.os.Errno { .. } => false }
+    if ok { std.sys.stat_meta(st).kind } else { std.sys.FileKind.Other }
+}
+
+/// Options controlling `list_dir_raw`'s single-pass scan.
+@derive(Copy)
+pub struct RawListConfig {
+    pub scan_ignore_dots: bool = true,
+    pub sort_entries: bool = true,
+    pub files_and_dirs_only: bool = false,
+    pub drop_hidden: bool = false,
+    pub drop_hidden_dirs: bool = false,
+    pub nul_terminate: bool = false,
+    pub filter_files: bool = false,
+    pub follow: bool = false,
+    /// Fill each item's `meta` from the kernel's own record. Darwin answers that with
+    /// `getattrlistbulk(2)`, which returns an entry's size, mtime and mode in the same syscall
+    /// that lists its directory, so a walk that filters on metadata never stats an entry.
+    /// Everywhere else, and under `follow`, the field stays empty and the caller stats.
+    pub want_meta: bool = false,
+}
+
+/// Whether the list's own filters keep one entry, in the one order the cursor loop and the Darwin
+/// bulk loop both ask them: the cheap kind and byte tests, then the caller's file-name filter.
+@inline
+priv fn list_entry_kept(cfg: RawListConfig, keep_file: |[u8]| -> bool, leaf: [u8], kind: std.sys.FileKind, is_hidden: bool) -> bool {
+    if cfg.files_and_dirs_only && !(kind is std.sys.FileKind.File) && !(kind is std.sys.FileKind.Dir) && !(cfg.follow && (kind is std.sys.FileKind.Symlink)) { return false }
+    if is_hidden && cfg.drop_hidden_dirs && (kind is std.sys.FileKind.Dir) { return false }
+    if cfg.filter_files && (kind is std.sys.FileKind.File) && !keep_file(leaf) { return false }
+    true
+}
+
+/// Appends one kept entry's name to the raw slab and its descriptor to `items`, the one push both
+/// listing backends share.
+@inline
+priv fn list_push(mut names: std.bytes.Bytes, mut items: Vec<RawDirItem>, leaf: [u8], kind: std.sys.FileKind, hidden: bool, ino: u64, meta: BulkMeta, nul_terminate: bool) fails { std.os.Errno } {
+    let off: u64 = names.len()
+    if off > 0xffff_fffeu64 || leaf.len > 0xffff_fffeu64 { fail std.os.Errno { code: std.os.ENOMEM } }
+    names.push_bytes(leaf)
+    if nul_terminate { names.push_byte(0u8) }
+    items.push(RawDirItem { off: off.to_u32(), len: leaf.len.to_u32(), kind, hidden, ino, meta })
+}
+
+/// Direct Linux `linux_dirent64` chunk decoder (19-byte header + NUL-terminated `d_name`),
+/// skipping `DirCursor.next_in_chunk` layout dispatch and pre-reserving `names` and `items`.
+@overflow(wrap)
+priv fn list_dir_linux_chunk(
+    dir: std.os.DirFd, cfg: RawListConfig, keep_file: |[u8]| -> bool,
+    dent_buf: std.bytes.Bytes, filled: u64, mut st: std.sys.CStat, mut dm: DirMeta,
+    mut names: std.bytes.Bytes, mut items: Vec<RawDirItem>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    if filled > dent_buf.len() { fail std.os.Errno { code: std.os.EINVAL } }
+    let dv: [u8] = dent_buf.view_range(0u64, filled)
+    names.reserve(filled); items.reserve(filled / 24u64 + 1u64)
+    let at: u64 = 0u64
+    while at < filled {
+        if filled - at < 21u64 { fail std.os.Errno { code: std.os.EINVAL } }
+        let rl: u64 = std.bytes.load_u16_le(dv, at + 16u64).to_u64()
+        if rl < 21u64 || rl > filled - at { fail std.os.Errno { code: std.os.EINVAL } }
+        let na: u64 = at + 19u64; let re: u64 = at + rl; let is_dot: bool = dv[na] == 46u8
+        if is_dot && (dv[na + 1u64] == 0u8 || (dv[na + 1u64] == 46u8 && na + 2u64 < re && dv[na + 2u64] == 0u8)) { at = re; continue }
+        let ne: u64 = std.bytes.find_byte(dv, na, re, 0u8)
+        if ne <= na || ne >= re { fail std.os.Errno { code: std.os.EINVAL } }
+        let nl: u64 = ne - na; let dt: u8 = dv[at + 18u64]; let leaf: [u8] = dv[na..ne]
+        let kind_known: bool = false; let kind: std.sys.FileKind = std.sys.FileKind.Other
+        if is_dot && cfg.scan_ignore_dots {
+            if nl == 4u64 && std.bytes.eq(leaf, b".git") {
+                kind = resolve_dirent_kind(dir, dent_buf, std.os.RawDirent { name_off: na, name_len: nl, dtype: dt }, mut st)
+                kind_known = true
+                if !(kind is std.sys.FileKind.Other) { dm.local_git = Option.Some(kind) }
+            } else { record_dot_entry(leaf, std.sys.FileKind.Other, mut dm) }
+        }
+        if is_dot && cfg.drop_hidden { at = re; continue }
+        if !kind_known {
+            kind = if dt == 8u8 { std.sys.FileKind.File }
+                else if dt == 4u8 { std.sys.FileKind.Dir }
+                else if dt == 10u8 { std.sys.FileKind.Symlink }
+                else if dt != 0u8 { std.sys.FileKind.Other }
+                else { resolve_dirent_kind(dir, dent_buf, std.os.RawDirent { name_off: na, name_len: nl, dtype: 0u8 }, mut st) }
+        }
+        if list_entry_kept(cfg, keep_file, leaf, kind, is_dot) {
+            list_push(mut names, mut items, leaf, kind, false, std.bytes.load_u64_le(dv, at), BulkMeta.none(), cfg.nul_terminate)?
+        }
+        at = re
+    }
+}
+
+/// The `getdirentries64` pass: one `DirCursor` chunk at a time, resolving each entry's kind from
+/// `d_type` (or one `fstatat` on `DT_UNKNOWN`) and recording the ignore files it names.
+priv fn list_dir_cursor(
+    dir: std.os.DirFd, cfg: RawListConfig, keep_file: |[u8]| -> bool,
+    mut dent_buf: std.bytes.Bytes, mut names: std.bytes.Bytes, mut items: Vec<RawDirItem>,
+) -> DirMeta needs { std.os.Libc } fails { std.os.Errno } {
+    let dm: DirMeta = DirMeta { local_git: Option.None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    while cur.read_chunk(dir, mut dent_buf, RAW_DIRENT_CHUNK)? {
+        if std.os.linux() && !cfg.follow {
+            list_dir_linux_chunk(dir, cfg, keep_file, dent_buf, cur.chunk_bytes(), mut st, mut dm, mut names, mut items)?
+            continue
+        }
+        let dv: [u8] = dent_buf.view_of()
+        while cur.next_in_chunk(dent_buf)? is .Some(ent) {
+            let nend: u64 = ent.name_off + ent.name_len
+            let is_dot: bool = dv[ent.name_off] == 46u8
+            let is_hidden: bool = is_dot || ent.hidden
+            let kind_known: bool = false
+            let kind: std.sys.FileKind = std.sys.FileKind.Other
+            if is_dot && cfg.scan_ignore_dots {
+                let leaf: [u8] = dv[ent.name_off..nend]
+                if ent.name_len == 4u64 && std.bytes.eq(leaf, b".git") {
+                    kind = resolve_dirent_kind(dir, dent_buf, ent, mut st)
+                    kind_known = true
+                    if !(kind is std.sys.FileKind.Other) { dm.local_git = Option.Some(kind) }
+                } else {
+                    record_dot_entry(leaf, std.sys.FileKind.Other, mut dm)
+                }
+            }
+            // Under `follow`, `stat` decides what a hidden entry is, so a hidden entry is never
+            // dropped before its type is known: `rg -L` reports a dangling hidden link's error
+            // (`d/.x: No such file or directory`) even with `--hidden` off, and only the caller
+            // may drop the resolved entry. Without `follow` the shortcut stays free.
+            if is_hidden && cfg.drop_hidden && !cfg.follow { continue }
+            if !kind_known { kind = resolve_dirent_kind(dir, dent_buf, ent, mut st) }
+            if cfg.follow && (kind is std.sys.FileKind.Symlink) {
+                let ok_f: bool = try { dir.fstatat_in(dent_buf, ent.name_off, ent.name_len, mut st, 0i32)?; true } catch { std.os.Errno { .. } => false }
+                if ok_f { kind = std.sys.stat_meta(st).kind }
+            }
+            let leaf: [u8] = dv[ent.name_off..nend]
+            if !list_entry_kept(cfg, keep_file, leaf, kind, is_hidden) { continue }
+            list_push(mut names, mut items, leaf, kind, ent.hidden, ent.ino, BulkMeta.none(), cfg.nul_terminate)?
+        }
+    }
+    dm
+}
+
+/// The Darwin `getattrlistbulk(2)` pass: one kernel trip per chunk returns names, kinds and (here,
+/// always) size, mtime and mode, so a metadata-filtering walk never calls `fstatat`. `first` is the
+/// count the caller's opening read already returned.
+priv fn list_dir_bulk(
+    dir: std.os.DirFd, cfg: RawListConfig, keep_file: |[u8]| -> bool, first: i32,
+    mut dent_buf: std.bytes.Bytes, mut names: std.bytes.Bytes, mut items: Vec<RawDirItem>,
+) -> DirMeta needs { std.os.Libc, DarwinBulkSys } fails { std.os.Errno } {
+    let dm: DirMeta = DirMeta { local_git: Option.None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let count: i32 = first
+    loop {
+        if count <= 0 { break }
+        let raw: [u8] = dent_buf.view_of()
+        let rec_at: u64 = 0u64
+        for _idx in 0..count.to_u64() {
+            let parsed: BulkRec = bulk_decode_rec(raw, rec_at, 0u64)
+            match parsed {
+                BulkRec.Truncated => fail std.os.Errno { code: std.os.EINVAL },
+                BulkRec.DotSkip { rec_end } => rec_at = rec_end,
+                // One record the kernel could not describe (its `ATTR_CMN_ERROR` bit is set)
+                // costs its own entry, never the chunk.
+                BulkRec.Malformed { rec_end } => rec_at = rec_end,
+                BulkRec.Entry {
+                    rec_end, noff, raw_len, entry_err, ret_cmn, has_objtype, objtype, has_mode, mode,
+                    ret_file, ino, dsize, asize, mtime_ns, ..
+                } => {
+                    rec_at = rec_end
+                    let leaf: [u8] = raw[noff..(noff + raw_len)]
+                    // `VNON` (0) names no file type at all, so it is no more a kind than a
+                    // missing attribute is.
+                    let has_kind: bool = has_objtype && objtype != 0u32
+                    let kind: std.sys.FileKind = if has_kind {
+                        darwin_objtype_kind(objtype)
+                    } else if has_mode {
+                        darwin_mode_kind(mode)
+                    } else {
+                        std.sys.FileKind.Other
+                    }
+                    // A complete record must carry every attribute this pass asked for: an entry
+                    // the kernel could not describe (`ATTR_CMN_ERROR`), one with no kind, one
+                    // whose kind is `VNON` (`objtype == 0`, no file type at all), one whose mode
+                    // or mtime was left out, or a file/link missing any `DARWIN_FILE_ATTRS_REQUIRED`
+                    // bit (link count, allocation size, or data length) is a record this listing
+                    // cannot answer for. It is one `fstatat` away from the cursor path's answer,
+                    // never a silently unnamed `Other` entry or zeroed `disk`/`size`.
+                    let file_attrs_ok: bool = !(kind is std.sys.FileKind.File) && !(kind is std.sys.FileKind.Symlink)
+                        || (ret_file & DARWIN_FILE_ATTRS_REQUIRED) == DARWIN_FILE_ATTRS_REQUIRED
+                    let complete: bool = entry_err == 0 && has_kind && has_mode
+                        && (ret_cmn & DARWIN_ATTR_CMN_MODTIME) != 0u32 && file_attrs_ok
+                    let meta: BulkMeta = BulkMeta {
+                        present: complete,
+                        size: asize, disk: dsize, mtime_ns,
+                        mode: if complete { darwin_mode_with_ifmt(mode, objtype) } else { 0u16 },
+                    }
+                    if !complete {
+                        let stat_ok: bool = try {
+                            dir.fstatat_in(dent_buf, noff, raw_len, mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+                            true
+                        } catch { std.os.Errno { .. } => false }
+                        if stat_ok {
+                            let sm: std.sys.Stat = std.sys.stat_meta(st)
+                            let blocks: i64 = std.sys.stat_blocks(st)
+                            let disk: u64 = if blocks > 0i64 {
+                                let bu: u64 = blocks.to_u64()
+                                if bu > std.u64.MAX / 512u64 { std.u64.MAX } else { bu * 512u64 }
+                            } else {
+                                0u64
+                            }
+                            kind = sm.kind
+                            meta = BulkMeta {
+                                present: true,
+                                size: if kind is std.sys.FileKind.Dir { 0u64 } else { sm.len },
+                                disk, mtime_ns: sm.modified.ns, mode: sm.mode,
+                            }
+                        }
+                    }
+                    let is_dot: bool = leaf.len > 0u64 && leaf[0] == 46u8
+                    if is_dot && cfg.scan_ignore_dots {
+                        if leaf.len == 4u64 && std.bytes.eq(leaf, b".git") {
+                            if !(kind is std.sys.FileKind.Other) { dm.local_git = Option.Some(kind) }
+                        } else {
+                            record_dot_entry(leaf, std.sys.FileKind.Other, mut dm)
+                        }
+                    }
+                    if is_dot && cfg.drop_hidden && !cfg.follow { continue }
+                    if !list_entry_kept(cfg, keep_file, leaf, kind, is_dot) { continue }
+                    list_push(mut names, mut items, leaf, kind, is_dot, ino, meta, cfg.nul_terminate)?
+                },
+            }
+        }
+        count = bulk_read_dir_chunk(dir, BulkWant.Metadata, mut dent_buf, RAW_BULK_CHUNK)?
+    }
+    dm
+}
+
+/// Single-pass directory listing into a contiguous raw-byte `names` slab + `items`, recording
+/// `.git`/`.gitignore`/`.ignore`/`.rgignore`, optionally pre-filtering hidden and file entries on
+/// raw `[u8]` bytes, and optionally sorting lexicographically. On Darwin a listing that wants
+/// metadata takes the `getattrlistbulk(2)` pass; every other case, and every volume that cannot
+/// answer bulk, takes the `getdirentries64` cursor exactly as before.
+pub fn list_dir_raw(
+    dir: std.os.DirFd, cfg: RawListConfig, keep_file: |[u8]| -> bool,
+    mut dent_buf: std.bytes.Bytes, mut names: std.bytes.Bytes, mut items: Vec<RawDirItem>,
+) -> DirMeta needs { std.os.Libc, DarwinBulkSys } fails { std.os.Errno } {
+    names.clear(); items.clear()
+    let dm: DirMeta = DirMeta { local_git: Option.None, has_gitignore: false, has_ignore: false, has_rgignore: false, has_fdignore: false }
+    let took_bulk: bool = false
+    if cfg.want_meta && !cfg.follow && std.os.target_os() == 1u8 {
+        // The first read happens before any entry is consumed, so an unsupported volume can still
+        // be listed by the cursor path.
+        match bulk_try_first_chunk(dir, BulkWant.Metadata, mut dent_buf, RAW_BULK_CHUNK)? {
+            BulkFirst.Unsupported => (),
+            BulkFirst.Count(n) => {
+                dm = list_dir_bulk(dir, cfg, keep_file, n, mut dent_buf, mut names, mut items)?
+                took_bulk = true
+            },
+        }
+    }
+    if !took_bulk { dm = list_dir_cursor(dir, cfg, keep_file, mut dent_buf, mut names, mut items)? }
+    if cfg.sort_entries && items.len() > 1u64 {
+        sort_raw_items(names.view_of(), mut items)
+    }
+    dm
+}
+/// Reads an already-open ignore or git-metadata file descriptor safely: rejects directories with
+/// `EISDIR`, skips (`None`) non-regular files (FIFOs, `/dev/zero`, sockets, block devices) and
+/// files larger than `MAX_IGNORE_FILE_BYTES`.
+priv fn read_fd_bounded_ignore(fd: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { std.os.Errno } {
+    let st: std.sys.Stat = std.sys.stat_meta(fd.fstat()?)
+    if st.kind is std.sys.FileKind.Dir { fail std.os.Errno { code: std.os.EISDIR } }
+    if !(st.kind is std.sys.FileKind.File) { return .None }
+    if st.len > MAX_IGNORE_FILE_BYTES { return .None }
+    let cap: u64 = if st.len > 0u64 && st.len < MAX_IGNORE_FILE_BYTES { st.len + 1u64 } else { 1024u64 }
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    loop {
+        let rem: u64 = MAX_IGNORE_FILE_BYTES - data.len()
+        let chunk: u64 = if rem < 65_536u64 { rem + 1u64 } else { 65_536u64 }
+        let got: u64 = data.read_from_fd(fd, chunk)?
+        if got == 0u64 { break }
+        if data.len() > MAX_IGNORE_FILE_BYTES { return .None }
+    }
+    .Some(data)
+}
+
+/// `EISDIR` means a *directory* wears an ignore file's name. `ripgrep` (`quiet_dir`) walks it
+/// like any other directory without a word; `fd` reports it, so `quiet_dir` is the tool's call.
+priv fn errno_to_read_res(code: i32, optional: bool, quiet_dir: bool) -> ReadFileRes {
+    if quiet_dir && code == std.os.EISDIR { return ReadFileRes.Skip }
+    if optional && (code == std.os.ENOENT || code == std.os.ENOTDIR || code == std.os.EACCES) { ReadFileRes.Skip } else { ReadFileRes.Err }
+}
+
+priv fn read_at_res(dir: std.os.DirFd, name: [u8], optional: bool, quiet_dir: bool) -> ReadFileRes needs { std.os.Libc } {
+    try {
+        // O_NONBLOCK is a no-op on regular files and prevents a FIFO named .gitignore from blocking openat.
+        let fd: std.os.Fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)?
+        defer std.os.close_quiet(move fd)
+        match read_fd_bounded_ignore(fd)? {
+            .Some(data) => ReadFileRes.Ok { data },
+            .None => ReadFileRes.Skip,
+        }
+    } catch { std.os.Errno { code } => errno_to_read_res(code, optional, quiet_dir) }
+}
+
+/// Safely reads a raw-byte ignore-file path with `O_RDONLY | O_NONBLOCK` + `fstat` regular-file
+/// check + `MAX_IGNORE_FILE_BYTES` cap. Answers `None` for non-regular files (FIFOs, `/dev/zero`,
+/// sockets) or oversized files, `EISDIR` for directories, and `Errno` for OS failures.
+pub fn read_ignore_path_bytes(path: [u8]) -> Option<std.bytes.Bytes> needs { std.os.Libc } fails { std.os.Errno } {
+    if path.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
+    if std.bytes.find_byte(path, 0u64, path.len, 0u8) < path.len { fail std.os.Errno { code: std.os.EINVAL } }
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let opened: Result<std.os.Fd, i32> = try {
+        Result.Ok { value: cwd.open_at_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)? }
+    } catch {
+        std.os.Errno { code } => Result.Err { error: code },
+    }
+    let _: i32 = std.os.DirFd.into_raw(move cwd)
+    match opened {
+        .Ok(fd) => { defer std.os.close_quiet(move fd); read_fd_bounded_ignore(fd)? },
+        .Err(code) => fail std.os.Errno { code },
+    }
+}
+
+priv fn raw_read_file_res(path: [u8], optional: bool, quiet_dir: bool) -> ReadFileRes needs { std.os.Libc } {
+    try {
+        match read_ignore_path_bytes(path)? {
+            .Some(data) => ReadFileRes.Ok { data },
+            .None => ReadFileRes.Skip,
+        }
+    } catch { std.os.Errno { code } => errno_to_read_res(code, optional, quiet_dir) }
+}
+
+priv fn raw_read_text_quiet(path: [u8]) -> Option<str> needs { std.os.Libc } {
+    match raw_read_file_res(path, true, true) {
+        ReadFileRes.Ok { data } => try { Option.Some((data).to_str()?) } catch { std.Malformed { .. } => Option.None },
+        _ => Option.None,
+    }
+}
+
+priv fn raw_load_gitdir_text_exclude(
+    mut ig: Ignore, repo_dir: [u8], ptr_text: str, base: [u8], bkind: BaseKind,
+    report_non_utf8: bool, quiet_dir: bool, mut bad: Option<str>, mut errors: Vec<str>,
+) needs { std.os.Libc } {
+    let (gitdir, common_path) = match gitfile_paths(repo_dir, ptr_text) { .Some(value) => value, .None => return }
+    let excl: std.bytes.Bytes = gitfile_exclude_path(gitdir.view_of(), raw_read_text_quiet(common_path.view_of()))
+    apply_read_res_opt(mut ig, base, bkind, raw_read_file_res(excl.view_of(), true, quiet_dir), Tier.Exclude, excl.view_of(), report_non_utf8, mut bad, mut errors)
+}
+
+priv fn raw_load_git_exclude(
+    mut ig: Ignore, dir: [u8], base: [u8], bkind: BaseKind, git_kind: std.sys.FileKind,
+    report_non_utf8: bool, quiet_dir: bool, mut bad: Option<str>, mut errors: Vec<str>,
+) needs { std.os.Libc } {
+    let git_path: std.bytes.Bytes = join_path_bytes(dir, b".git")
+    let eff: std.sys.FileKind = match git_kind {
+        std.sys.FileKind.Symlink => try { raw_stat_at(git_path.view_of(), true)?.kind } catch { std.sys.IoError { .. } => std.sys.FileKind.Other },
+        _ => git_kind,
+    }
+    if eff is std.sys.FileKind.Dir {
+        let excl: std.bytes.Bytes = join_path_bytes(git_path.view_of(), b"info/exclude")
+        apply_read_res_opt(mut ig, base, bkind, raw_read_file_res(excl.view_of(), true, quiet_dir), Tier.Exclude, excl.view_of(), report_non_utf8, mut bad, mut errors)
+    } else if eff is std.sys.FileKind.File {
+        if raw_read_text_quiet(git_path.view_of()) is .Some(ptr) {
+            raw_load_gitdir_text_exclude(mut ig, dir, ptr, base, bkind, report_non_utf8, quiet_dir, mut bad, mut errors)
+        }
+    }
+}
+
+priv fn resolve_raw_dir(dir: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let utf8_end: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dir.len {
+        let j: u64 = i
+        while j < dir.len && dir[j] != 47u8 { j = j + 1u64 }
+        let ok: bool = try { std.bytes.validate_utf8(dir[i..j])?; true } catch { std.Malformed { .. } => false }
+        if !ok { break }
+        utf8_end = j
+        while j < dir.len && dir[j] == 47u8 { j = j + 1u64 }
+        i = j
+    }
+    if utf8_end > 0u64 && decode_utf8_line(dir[0..utf8_end]) is .Some(pfx) {
+        let resolved: Option<str> = try { Option.Some(std.sys.Fs.resolve(pfx)?) } catch { std.sys.IoError { .. } => Option.None }
+        if resolved is .Some(r) {
+            if utf8_end == dir.len { return raw_bytes_from_str(r) }
+            let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.len + (dir.len - utf8_end) + 1u64)
+            joined.push_str(r)
+            if dir[utf8_end] != 47u8 && (r.len == 0u64 || r.byte(r.len - 1u64) != '/') { joined.push_byte(47u8) }
+            joined.push_bytes(dir[utf8_end..dir.len])
+            return normalize_raw_path(joined.view_of())
+        }
+    }
+    if dir.len > 0u64 && dir[0u64] == 47u8 { return normalize_raw_path(dir) }
+    let cwd_opt: Option<str> = try { Option.Some { value: std.sys.Fs.resolve(".")? } } catch { std.sys.IoError { .. } => Option.None }
+    if cwd_opt is .Some(cwd) && cwd.len > 0u64 {
+        let joined: std.bytes.Bytes = join_path_bytes(cwd, dir)
+        return normalize_raw_path(joined.view_of())
+    }
+    normalize_raw_path(dir)
+}
+
+priv fn raw_ensure_global_ignore(mut global_ig: Ignore, mut global_loaded: bool, global_ignore: Option<str>) needs { std.sys.Fs, std.os.Libc } {
+    if global_loaded { return }
+    global_loaded = true
+    if global_ignore is .Some(p) && p.len > 0u64 {
+        let raw_opt: Option<std.bytes.Bytes> = try { read_ignore_path_bytes(p)? } catch { std.os.Errno { .. } => read_bytes_quiet(p) }
+        if raw_opt is .Some(raw) { global_ig.add_bytes_tiered_raw(b"", BaseKind.UnderRoot, raw.view_of(), Tier.Global) }
+    }
+}
+
+/// Shared root-ignore loader for both `RawWalk` and `build_root_ignore_options` (`bgrep`).
+priv fn raw_load_root_ignores_into(
+    mut ig: Ignore, mut global_ig: Ignore, mut global_loaded: bool, mut repo: bool,
+    dir: [u8], local_git: Option<std.sys.FileKind>, policy: GitIgnorePolicy,
+    global_ignore: Option<str>, eager_global: bool, report_non_utf8: bool, tool: ToolIgnore,
+    iopts: IgnoreOptions,
+    mut bad: Option<str>, mut errors: Vec<str>,
+) needs { std.sys.Fs, std.os.Libc } {
+    let case_mode: CaseMode = if iopts.ignore_file_case_insensitive { CaseMode.Insensitive } else { CaseMode.Sensitive }
+    ig.set_fold(case_mode)
+    global_ig.set_fold(case_mode)
+    let canon: std.bytes.Bytes = resolve_raw_dir(dir)
+    let ancestors: Vec<RawAncestor> = collect_ancestors_bytes(canon.view_of())
+    let anc_git: Option<(u64, std.sys.FileKind)> = .None
+    if (local_git is .None) && !(policy is GitIgnorePolicy.Never) {
+        for i in 0..ancestors.len() {
+            let probe: std.bytes.Bytes = join_path_bytes(ancestors[i].dir.view_of(), b".git")
+            let res: Option<std.sys.FileKind> = try { Option.Some { value: raw_stat_at(probe.view_of(), false)?.kind } } catch { std.sys.IoError { .. } => Option.None }
+            if res is .Some(kind) { anc_git = Option.Some { value: (i, kind) }; break }
+        }
+    }
+    let (is_repo, jobs) = plan_root_ignores(dir, ancestors, local_git, anc_git, policy, tool, iopts)
+    let quiet_dir: bool = tool is ToolIgnore.Rgignore
+    repo = is_repo
+    if (repo || (eager_global && !(policy is GitIgnorePolicy.Never))) && !iopts.no_ignore_global {
+        raw_ensure_global_ignore(mut global_ig, mut global_loaded, global_ignore)
+    }
+    for job in jobs {
+        match job {
+            RootIgnoreJob.GitExclude { dir: gd, base, bkind, kind } => raw_load_git_exclude(mut ig, gd.view_of(), base.view_of(), bkind, kind, report_non_utf8, quiet_dir, mut bad, mut errors),
+            RootIgnoreJob.File { path, base, bkind, tier } => apply_read_res_opt(mut ig, base.view_of(), bkind, raw_read_file_res(path.view_of(), true, quiet_dir), tier, path.view_of(), report_non_utf8, mut bad, mut errors),
+        }
+    }
+}
+
+priv fn load_at_tier(
+    mut ig: Ignore, dir: std.os.DirFd, display_dir: [u8], dir_rel: [u8],
+    leaf: [u8], tier: Tier, optional: bool, report_non_utf8: bool, quiet_dir: bool,
+    mut bad: Option<str>, mut errors: Vec<str>,
+) needs { std.os.Libc } {
+    match read_at_res(dir, leaf, optional, quiet_dir) {
+        ReadFileRes.Skip => (),
+        res => {
+            let full: std.bytes.Bytes = join_path_bytes(display_dir, leaf)
+            apply_read_res_opt(mut ig, dir_rel, BaseKind.UnderRoot, res, tier, full.view_of(), report_non_utf8, mut bad, mut errors)
+        },
+    }
+}
+
+/// Loads a directory's own ignore files (`.git/info/exclude`, `.gitignore`, `.ignore`, and the
+/// tool's private file: `.rgignore` or `.fdignore`) directly via open `dir` (`openat`, safe past
+/// `PATH_MAX`). Every one is optional: an unreadable ignore file is skipped silently and the walk
+/// carries on, matching `ripgrep` (only a missing directory or a malformed entry is an error).
+priv fn load_open_dir_ignores_into(
+    mut ig: Ignore, dir: std.os.DirFd, display_dir: [u8], dir_rel: [u8], dots: DirMeta,
+    policy: GitIgnorePolicy, in_repo: bool, load_git_excl: bool, report_non_utf8: bool, tool: ToolIgnore,
+    iopts: IgnoreOptions,
+    mut bad: Option<str>, mut errors: Vec<str>,
+) needs { std.os.Libc } {
+    ig.set_fold(if iopts.ignore_file_case_insensitive { CaseMode.Insensitive } else { CaseMode.Sensitive })
+    let quiet_dir: bool = tool is ToolIgnore.Rgignore
+    if load_git_excl && !iopts.no_ignore_exclude && dots.local_git is .Some(gk) && !(policy is GitIgnorePolicy.Never) {
+        match gk {
+            std.sys.FileKind.Dir => load_at_tier(mut ig, dir, display_dir, dir_rel, b".git/info/exclude", Tier.Exclude, true, report_non_utf8, quiet_dir, mut bad, mut errors),
+            std.sys.FileKind.File => {
+                if read_at_res(dir, b".git", true, false) is ReadFileRes.Ok { data } {
+                    if decode_utf8_line(data.view_of()) is .Some(ptr) {
+                        raw_load_gitdir_text_exclude(mut ig, display_dir, ptr, dir_rel, BaseKind.UnderRoot, report_non_utf8, quiet_dir, mut bad, mut errors)
+                    }
+                }
+            },
+            std.sys.FileKind.Symlink => raw_load_git_exclude(mut ig, display_dir, dir_rel, BaseKind.UnderRoot, gk, report_non_utf8, quiet_dir, mut bad, mut errors),
+            std.sys.FileKind.Other => (),
+        }
+    }
+    if dots.has_gitignore && !(policy is GitIgnorePolicy.Never) && (in_repo || (policy is GitIgnorePolicy.Always)) {
+        load_at_tier(mut ig, dir, display_dir, dir_rel, b".gitignore", Tier.Gitignore, true, report_non_utf8, quiet_dir, mut bad, mut errors)
+    }
+    if !iopts.no_ignore_dot {
+        if dots.has_ignore { load_at_tier(mut ig, dir, display_dir, dir_rel, b".ignore", Tier.Ignore, true, report_non_utf8, quiet_dir, mut bad, mut errors) }
+        if tool is ToolIgnore.Rgignore && dots.has_rgignore { load_at_tier(mut ig, dir, display_dir, dir_rel, b".rgignore", Tier.Rgignore, true, report_non_utf8, quiet_dir, mut bad, mut errors) }
+        if tool is ToolIgnore.FdIgnore && dots.has_fdignore { load_at_tier(mut ig, dir, display_dir, dir_rel, b".fdignore", Tier.FdIgnore, true, report_non_utf8, quiet_dir, mut bad, mut errors) }
+    }
+}
+
+priv fn raw_walk_push(mut w: RawWalk, move dir: std.bytes.Bytes, move rel: std.bytes.Bytes, depth: u64) needs {  std.sys.Fs, std.os.Libc, DarwinBulkSys } {
+    let fd: std.os.DirFd = try { std.os.DirFd.open_path_bytes(dir.view_of(), depth == 0u64)? } catch {
+        std.os.Errno { .. } => { note_walk_err(mut w.bad, mut w.errors, lossy_path_bytes(dir.view_of())); return },
+    }
+    defer std.os.DirFd.close_quiet(move fd)
+    if depth > 0u64 && w.opts.one_file_system && w.core.one_fs {
+        if dir_dev(fd) is .Some(d) && d != w.core.root_dev { return }
+    }
+    let scan_ig: bool = !w.opts.no_ignore
+    let drop_hid: bool = !w.opts.hidden && !scan_ig && w.opts.excludes.len() == 0u64
+    let lcfg: RawListConfig = RawListConfig { scan_ignore_dots: scan_ig, sort_entries: w.opts.sorted, drop_hidden: drop_hid }
+    let (slab, entries) = take_frame_bufs(mut w.core, 256u64)
+    let dm: DirMeta = try { list_dir_raw(fd, lcfg, |_leaf: [u8]| -> bool { true }, mut w.core.dent_buf, mut slab, mut entries)? } catch {
+        std.os.Errno { .. } => { note_walk_err(mut w.bad, mut w.errors, lossy_path_bytes(dir.view_of())); return },
+    }
+    let mark: (u64, u64) = w.ig.mark()
+    let prev_repo: bool = w.repo
+    let prev_git_floor: u64 = w.ig.peek_repo()
+    if scan_ig {
+        let dv: [u8] = dir.view_of(); let rv: [u8] = rel.view_of()
+        let report_non_utf8: bool = w.opts.ignore.report_non_utf8 || (w.opts.tool is ToolIgnore.FdIgnore)
+        let load_nested_git: bool = false
+        if rv.len == 0u64 {
+            raw_load_root_ignores_into(mut w.ig, mut w.core.global_ig, mut w.core.global_loaded, mut w.repo, dv, dm.local_git, w.opts.gitignore, w.opts.global_ignore, false, report_non_utf8, w.opts.tool, w.opts.ignore, mut w.bad, mut w.errors)
+        } else if dm.local_git is Option.Some && !(w.opts.gitignore is GitIgnorePolicy.Never) {
+            w.repo = true; prev_git_floor = w.ig.enter_repo()
+            if !w.opts.ignore.no_ignore_global { raw_ensure_global_ignore(mut w.core.global_ig, mut w.core.global_loaded, w.opts.global_ignore) }
+            load_nested_git = true
+        }
+        if rv.len == 0u64 || !(dm.local_git is .None) || dm.has_gitignore || dm.has_ignore || dm.has_rgignore || dm.has_fdignore {
+            load_open_dir_ignores_into(mut w.ig, fd, dv, rv, dm, w.opts.gitignore, w.repo, load_nested_git, report_non_utf8, w.opts.tool, w.opts.ignore, mut w.bad, mut w.errors)
+        }
+    }
+    push_walk_frame(mut w.core, move dir, move rel, move slab, move entries, mark, depth, prev_repo, prev_git_floor)
+}
+
+/// The next entry in depth-first order with lossless raw OS path bytes, or `None` when done.
+@overflow(wrap)
+pub fn RawWalk.next(mut w: RawWalk) -> Option<RawEntry> needs { std.sys.Fs, std.os.Libc, DarwinBulkSys } {
+    let cfg: WalkCfg = WalkCfg {
+        hidden: w.opts.hidden, no_ignore: w.opts.no_ignore,
+        max_depth: w.opts.max_depth, enter_git: w.opts.enter_git,
+        tool: w.opts.tool,
+    }
+    if std.buf.len(w.core.pending) > 0u64 {
+        let p: PendingRawDir = std.buf.pop(mut w.core.pending)
+        raw_walk_push(mut w, move p.dir, move p.rel, p.depth)
+    }
+    loop {
+        match walk_step_pure(cfg, w.opts.excludes.view_of(), mut w.core, mut w.ig, mut w.repo, mut w.bad, mut w.errors) {
+            NextStep.Yield { entry } => return .Some(entry),
+            NextStep.NeedRoot => {
+                if w.root_at >= w.opts.roots.len() { return .None }
+                let root: std.bytes.Bytes = w.opts.roots[w.root_at].clone()
+                w.root_at = w.root_at + 1u64
+                let st: std.sys.Stat = try { raw_root_stat(root.view_of())? } catch {
+                    std.sys.IoError { .. } => { note_walk_err(mut w.bad, mut w.errors, lossy_path_bytes(root.view_of())); continue },
+                }
+                w.core.one_fs = w.opts.one_file_system
+                w.core.root_dev = if w.core.one_fs { root_dev_of(root.view_of()) } else { 0u64 }
+                match classify_root_stat(move root, st, cfg.max_depth) {
+                    RootAction.PushDir { dir } => raw_walk_push(mut w, move dir, std.bytes.Bytes.new(), 0u64),
+                    RootAction.Yield { entry } => return .Some(entry),
+                    RootAction.Skip => (),
+                }
+            },
+        }
+    }
+}
+
+/// Immutable root ignore state built once per walked root, safely shared read-only across workers.
+/// `custom_on` is `--ignore-files` (true) versus `--no-ignore-files`, which drops every
+/// `--ignore-file` rule even one named after it; `custom_fold` is
+/// `--ignore-file-case-insensitive` for those rules.
+pub struct RootIgnore {
+    pub root: Ignore,
+    pub global: Ignore,
+    pub custom: Ignore,
+    pub in_repo: bool,
+    pub custom_on: bool = true,
+    pub custom_fold: bool = false,
+}
+pub fn RootIgnore.empty() -> RootIgnore { RootIgnore { root: Ignore.empty(), global: Ignore.empty(), custom: Ignore.empty(), in_repo: false } }
+
+/// Appends custom ignore-file bytes (`--ignore-file`) into `r.custom` (evaluated after local
+/// `.gitignore`/`.ignore`/`.rgignore` rules and active even under `--no-ignore`). `base` is the
+/// walked root's path relative to the cwd (empty for `.` or the cwd itself), so a leading `/`
+/// anchors where `ripgrep` anchors it: for `--ignore-file ig sub`, `/sub/x.txt` matches.
+pub fn RootIgnore.add_custom_ignore_bytes(mut r: RootIgnore, base: [u8], data: [u8]) {
+    if !r.custom_on { return }
+    r.custom.set_fold(if r.custom_fold { CaseMode.Insensitive } else { CaseMode.Sensitive })
+    let kind: BaseKind = if base.len == 0u64 { BaseKind.UnderRoot } else { BaseKind.Ancestor }
+    r.custom.add_bytes_tiered_raw(base, kind, data, Tier.Gitignore)
+}
+
+/// Whether `r` carries any root, custom, or global ignore rules.
+@inline
+pub fn RootIgnore.has_any_rules(r: RootIgnore) -> bool {
+    r.root.has_any_rules() || r.custom.has_any_rules() || r.global.has_any_rules()
+}
+
+/// Per-directory inherited nested ignore state below a walked root (`ig_slot` stays empty with
+/// zero heap allocations until a subdirectory introduces its own ignore rules or nested `.git`).
+pub struct DirIgnore { pub in_repo: bool, pub hide_root_git: bool, priv ig_slot: Vec<Ignore> }
+pub fn DirIgnore.root(in_repo: bool) -> DirIgnore { DirIgnore { in_repo, hide_root_git: false, ig_slot: Vec.new() } }
+pub fn DirIgnore.has_rules(d: DirIgnore) -> bool { d.ig_slot.len() > 0u64 }
+
+pub fn DirIgnore.clone_state(d: DirIgnore) -> DirIgnore {
+    let slot: Vec<Ignore> = Vec.new()
+    if d.ig_slot.len() > 0u64 { slot.push(d.ig_slot[0u64].clone()) }
+    DirIgnore { in_repo: d.in_repo, hide_root_git: d.hide_root_git, ig_slot: slot }
+}
+
+/// A serial walk's cut-back point on a `DirIgnore`: the rule and base marks of its first slot,
+/// that slot's repository floor, and the repository flags, all read before a directory's own
+/// ignore files extend the state for its subtree.
+@derive(Copy)
+pub struct DirIgnoreMark {
+    pub has_slot: bool,
+    pub rule: u64,
+    pub base: u64,
+    pub git_floor: u64,
+    pub in_repo: bool,
+    pub hide_root_git: bool,
+}
+
+/// Records where [[DirIgnore.rollback]] cuts `dig` back once a directory's subtree is done, so a
+/// depth-first walk extends one stack in place instead of cloning it per queued parallel job.
+pub fn DirIgnore.checkpoint(dig: DirIgnore) -> DirIgnoreMark {
+    let rule: u64 = 0u64
+    let base: u64 = 0u64
+    let floor: u64 = 0u64
+    let has: bool = dig.ig_slot.len() > 0u64
+    if has {
+        let (b, r) = dig.ig_slot[0u64].mark()
+        base = b
+        rule = r
+        floor = dig.ig_slot[0u64].peek_repo()
+    }
+    DirIgnoreMark { has_slot: has, rule, base, git_floor: floor, in_repo: dig.in_repo, hide_root_git: dig.hide_root_git }
+}
+
+/// Cuts `dig` back to `mark`: a first slot the directory introduced is dropped, rules its own
+/// ignore files appended are rewound, and the repository flags and floor resume as they were.
+pub fn DirIgnore.rollback(mut dig: DirIgnore, mark: DirIgnoreMark) {
+    if mark.has_slot {
+        if dig.ig_slot.len() > 0u64 {
+            dig.ig_slot[0u64].rewind((mark.base, mark.rule))
+            dig.ig_slot[0u64].restore_repo(mark.git_floor)
+        }
+    } else if dig.ig_slot.len() > 0u64 {
+        dig.ig_slot.truncate(0u64)
+    }
+    dig.in_repo = mark.in_repo
+    dig.hide_root_git = mark.hide_root_git
+}
+
+/// Builds the immutable `RootIgnore` for `root_path` honoring `iopts`, with `.rgignore` as the
+/// tool file.
+pub fn build_root_ignore_options(
+    root_path: [u8], root_dir: std.os.DirFd, dots: DirMeta, policy: GitIgnorePolicy,
+    global_ignore: Option<str>, iopts: IgnoreOptions, mut errors: Vec<str>,
+) -> RootIgnore needs { std.sys.Fs, std.os.Libc } {
+    build_root_ignore_with_tool_options(root_path, root_dir, dots, policy, global_ignore, ToolIgnore.Rgignore, iopts, mut errors)
+}
+
+/// Extends `dig` from open subdirectory `dir` honoring `iopts`, with `.rgignore` as the tool
+/// file: `extend_dir_ignore_with_tool_options` says how, once.
+pub fn DirIgnore.extend_in_dir_options(
+    mut dig: DirIgnore, dir: std.os.DirFd, display_dir: [u8], dir_rel: [u8],
+    dots: DirMeta, policy: GitIgnorePolicy, iopts: IgnoreOptions, mut errors: Vec<str>,
+) -> bool needs { std.os.Libc } {
+    extend_dir_ignore_with_tool_options(mut dig, dir, display_dir, dir_rel, dots, policy, ToolIgnore.Rgignore, iopts, mut errors)
+}
+
+/// Zero-alloc check of whether raw dirent `(parent_rel, name)` is ignored under `(root_ig, dig)`.
+@inline
+pub fn RootIgnore.is_ignored_entry(
+    root_ig: RootIgnore, dig: DirIgnore, parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> bool {
+    match root_ig.entry_verdict(dig, parent_rel, name, kind, mut scratch) {
+        .Some(value) => value,
+        .None => false,
+    }
+}
+
+/// Three-way ignore verdict for raw dirent `(parent_rel, name)` under `(root_ig, dig)`:
+/// `Some(true)` when ignored, `Some(false)` when a `!` rule re-includes it, `None` when no rule
+/// matched. The whitelist half also un-hides dot-entries, exactly like `ripgrep`.
+pub fn RootIgnore.entry_verdict(
+    root_ig: RootIgnore, dig: DirIgnore, parent_rel: [u8], name: [u8], kind: EntryKind, mut scratch: EntryScratch,
+) -> Option<bool> {
+    let has_sub: bool = dig.ig_slot.len() > 0u64
+    let has_custom: bool = root_ig.custom.has_any_rules()
+    if !root_ig.root.has_any_rules() && !has_sub && !has_custom && (!dig.in_repo || !root_ig.global.has_any_rules()) { return .None }
+    let d_ver: Option<(u8, bool)> = if has_sub {
+        ignore_verdict_ranked_entry(dig.ig_slot[0u64], parent_rel, name, kind, false, mut scratch)
+    } else { Option.None }
+    if d_ver is .Some(dv) && dv.0 >= root_ig.root.max_tier { return .Some(dv.1) }
+    let r_ver: Option<(u8, bool)> = if root_ig.root.has_any_rules() {
+        ignore_verdict_ranked_entry(root_ig.root, parent_rel, name, kind, dig.hide_root_git || !dig.in_repo, mut scratch)
+    } else { Option.None }
+    match d_ver {
+        .Some(dv) => match r_ver {
+            .Some(rv) => return .Some((if dv.0 >= rv.0 { dv.1 } else { rv.1 })),
+            .None => return .Some(dv.1),
+        },
+        .None => if r_ver is .Some(rv) { return .Some(rv.1) },
+    }
+    if has_custom {
+        if ignore_verdict_entry(root_ig.custom, parent_rel, name, kind, mut scratch) is .Some(value) {
+            return .Some(value)
+        }
+    }
+    if !dig.in_repo || !root_ig.global.has_any_rules() { return .None }
+    ignore_verdict_entry(root_ig.global, parent_rel, name, kind, mut scratch)
+}

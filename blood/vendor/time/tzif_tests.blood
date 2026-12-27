@@ -1,0 +1,1105 @@
+/// Pure unit tests for RFC 8536 / RFC 9636 TZif parsing, POSIX TZ footer evaluation, and local-time
+/// resolution. Runs on both native and VM engines with zero filesystem access.
+namespace time
+
+@derive(Copy)
+priv struct TtSpec {
+    priv utoff: i32
+    priv is_dst: bool
+    priv desig_idx: u8
+}
+
+priv fn push_header(
+    mut w: std.bytes.Writer,
+    ver: u8,
+    isut: u32,
+    isstd: u32,
+    leap: u32,
+    timecnt: u32,
+    typecnt: u32,
+    charcnt: u32,
+) {
+    w.push_bytes("TZif")
+    w.push_u8(ver)
+    for _ in 0u64..15u64 {
+        w.push_u8(0u8)
+    }
+    w.push_u32_be(isut)
+    w.push_u32_be(isstd)
+    w.push_u32_be(leap)
+    w.push_u32_be(timecnt)
+    w.push_u32_be(typecnt)
+    w.push_u32_be(charcnt)
+}
+
+priv fn build_v1(
+    trans: [i32],
+    tidxs: [u8],
+    types: [TtSpec],
+    chars: [u8],
+) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    push_header(
+        mut w,
+        0u8,
+        0u32,
+        0u32,
+        0u32,
+        trans.len().to_u32(),
+        types.len().to_u32(),
+        chars.len().to_u32(),
+    )
+    for t in trans {
+        w.push_u32_be(t.to_u32())
+    }
+    for idx in tidxs {
+        w.push_u8(idx)
+    }
+    for tt in types {
+        w.push_u32_be(tt.utoff.to_u32())
+        w.push_u8(if tt.is_dst { 1u8 } else { 0u8 })
+        w.push_u8(tt.desig_idx)
+    }
+    w.push_bytes(chars)
+    w.into_vec()
+}
+
+priv fn build_v2plus(
+    ver: u8,
+    trans: [i64],
+    tidxs: [u8],
+    types: [TtSpec],
+    chars: [u8],
+    footer: str,
+) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    // Minimal valid v1 stub (1 type, 1 NUL byte) skipped by v2+ readers.
+    push_header(mut w, ver, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32)
+    w.push_u32_be(0u32)
+    w.push_u8(0u8)
+    w.push_u8(0u8)
+    w.push_u8(0u8)
+
+    // v2+ header and 64-bit data block.
+    push_header(
+        mut w,
+        ver,
+        0u32,
+        0u32,
+        0u32,
+        trans.len().to_u32(),
+        types.len().to_u32(),
+        chars.len().to_u32(),
+    )
+    for t in trans {
+        w.push_u64_be(t.to_u64())
+    }
+    for idx in tidxs {
+        w.push_u8(idx)
+    }
+    for tt in types {
+        w.push_u32_be(tt.utoff.to_u32())
+        w.push_u8(if tt.is_dst { 1u8 } else { 0u8 })
+        w.push_u8(tt.desig_idx)
+    }
+    w.push_bytes(chars)
+    w.push_u8('\n')
+    w.push_bytes(footer)
+    w.push_u8('\n')
+    w.into_vec()
+}
+
+priv fn build_footer_only(ver: u8, footer: str) -> Vec<u8> {
+    build_v2plus(
+        ver,
+        [],
+        [],
+        [TtSpec { utoff: 0i32, is_dst: false, desig_idx: 0u8 }],
+        [0u8],
+        footer,
+    )
+}
+
+priv fn expect_err(bytes: [u8]) -> Option<TzErrorKind> {
+    try {
+        let _ = TimeZone.parse(bytes)?
+        .None
+    } catch {
+        TzError { kind, .. } => .Some(kind),
+    }
+}
+
+priv fn utc_secs(year: i32, month: u8, day: u8, hour: i64, min: i64, sec: i64) -> i64 {
+    let d = std.time.Date { year, month: std.time.Month(month), day: std.time.Day(day) }
+    std.time.days_from_civil(d) * 86_400 + hour * 3600 + min * 60 + sec
+}
+
+test "utc and fixed constructors return constant offsets across i64 range" {
+    let u = TimeZone.utc()
+    assert u.version() is .None
+    assert u.transition_count() == 0u64
+    assert u.footer() is .None
+    let ui = u.offset_at(0i64)
+    assert ui.offset_secs == 0i32 && !ui.is_dst && ui.abbrev == "UTC"
+    assert u.offset_at(std.i64.MIN) == ui
+    assert u.offset_at(std.i64.MAX) == ui
+
+    let ist = TimeZone.fixed(19_800i32, "+0530")
+    assert ist.offset_at(1_700_000_000i64) == ZoneInfo { offset_secs: 19_800i32, is_dst: false, abbrev: "+0530" }
+    assert ist.resolve_local(std.i64.MIN) == .Unique(ZoneInfo { offset_secs: 19_800i32, is_dst: false, abbrev: "+0530" })
+    assert ist.resolve_local(std.i64.MAX) == .Unique(ZoneInfo { offset_secs: 19_800i32, is_dst: false, abbrev: "+0530" })
+
+    // Extreme i32.MIN offset is safe in TimeZone.fixed (no overflow in abs).
+    let extreme = TimeZone.fixed(std.i32.MIN, "EXT")
+    assert extreme.offset_at(0i64).offset_secs == std.i32.MIN
+}
+
+test "TZif v1 32-bit transitions, pre-first non-DST selection, and version metadata" {
+    // RFC 8536 / RFC 9636 §3.2: timestamps before the first transition always use time type 0,
+    // even when type 0 is DST (EDT -4) and type 1 is STD (EST -5).
+    let chars: [u8; 8] = ['E', 'D', 'T', 0u8, 'E', 'S', 'T', 0u8]
+    let types: [TtSpec; 2] = [
+        TtSpec { utoff: -14_400i32, is_dst: true, desig_idx: 0u8 },
+        TtSpec { utoff: -18_000i32, is_dst: false, desig_idx: 4u8 },
+    ]
+    let t_spring: i32 = 1_710_054_000i32 // 2024-03-10T07:00:00Z
+    let t_fall: i32 = 1_730_613_600i32 // 2024-11-03T06:00:00Z
+    let raw = build_v1([t_spring, t_fall], [0u8, 1u8], types, chars)
+    let tz = TimeZone.parse(raw)?
+    assert tz.version() == .Some(1u8)
+    assert tz.transition_count() == 2u64
+    assert tz.footer() is .None
+
+    let est = ZoneInfo { offset_secs: -18_000i32, is_dst: false, abbrev: "EST" }
+    let edt = ZoneInfo { offset_secs: -14_400i32, is_dst: true, abbrev: "EDT" }
+    assert tz.offset_at(t_spring.to_i64() - 1i64) == edt
+    assert tz.offset_at(t_spring.to_i64()) == edt
+    assert tz.offset_at(t_fall.to_i64() - 1i64) == edt
+    assert tz.offset_at(t_fall.to_i64()) == est
+    assert tz.offset_at(t_fall.to_i64() + 1_000_000_000i64) == est
+
+    // When every ttinfo is DST, pre-first falls back to ttinfo[0].
+    let all_dst = build_v1(
+        [100i32],
+        [1u8],
+        [
+            TtSpec { utoff: 3600i32, is_dst: true, desig_idx: 0u8 },
+            TtSpec { utoff: 7200i32, is_dst: true, desig_idx: 4u8 },
+        ],
+        chars,
+    )
+    let tz_dst = TimeZone.parse(all_dst)?
+    assert tz_dst.offset_at(0i64).offset_secs == 3600i32
+    assert tz_dst.offset_at(100i64).offset_secs == 7200i32
+    // Zero transitions with no footer also selects time type 0.
+    let tz_empty = TimeZone.parse(build_v1([], [], types, chars))?
+    assert tz_empty.offset_at(0i64) == edt
+    assert tz_empty.resolve_local(0i64) == .Unique(edt)
+}
+
+test "TZif v2/v3/v4 and empty footer preserve last transition" {
+    let chars: [u8; 4] = ['U', 'T', 'C', 0u8]
+    let types: [TtSpec; 1] = [TtSpec { utoff: 0i32, is_dst: false, desig_idx: 0u8 }]
+    let vers: [u8; 3] = ['2', '3', '4']
+    for ver in vers {
+        let raw = build_v2plus(ver, [0i64], [0u8], types, chars, "")
+        let tz = TimeZone.parse(raw)?
+        assert tz.version() == .Some(ver - '0')
+        assert tz.footer() is .None
+        assert tz.offset_at(100i64) == ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" }
+    }
+
+    // Fixed quoted designation with half-hour offset and no DST.
+    let kolkata = TimeZone.parse(build_footer_only('2', "<+0530>-5:30"))?
+    assert kolkata.footer() == .Some("<+0530>-5:30")
+    assert kolkata.offset_at(utc_secs(2040, 6u8, 1u8, 0, 0, 0))
+        == ZoneInfo { offset_secs: 19_800i32, is_dst: false, abbrev: "+0530" }
+
+    // Negative offset quoted designation.
+    let ba = TimeZone.parse(build_footer_only('3', "<-03>3"))?
+    assert ba.offset_at(0i64) == ZoneInfo { offset_secs: -10_800i32, is_dst: false, abbrev: "-03" }
+}
+
+test "America/New_York POSIX footer across 2024, 2026, and post-2038 transitions" {
+    let chars: [u8; 8] = ['E', 'S', 'T', 0u8, 'E', 'D', 'T', 0u8]
+    let types: [TtSpec; 2] = [
+        TtSpec { utoff: -18_000i32, is_dst: false, desig_idx: 0u8 },
+        TtSpec { utoff: -14_400i32, is_dst: true, desig_idx: 4u8 },
+    ]
+    let t_2024_fall: i64 = utc_secs(2024, 11u8, 3u8, 6, 0, 0)
+    let raw = build_v2plus(
+        '2',
+        [utc_secs(2024, 3u8, 10u8, 7, 0, 0), t_2024_fall],
+        [1u8, 0u8],
+        types,
+        chars,
+        "EST5EDT,M3.2.0,M11.1.0",
+    )
+    let tz = TimeZone.parse(raw)?
+    let est = ZoneInfo { offset_secs: -18_000i32, is_dst: false, abbrev: "EST" }
+    let edt = ZoneInfo { offset_secs: -14_400i32, is_dst: true, abbrev: "EDT" }
+
+    // 2024 (explicit transitions)
+    assert tz.offset_at(utc_secs(2024, 3u8, 10u8, 6, 59, 59)) == est
+    assert tz.offset_at(utc_secs(2024, 3u8, 10u8, 7, 0, 0)) == edt
+    assert tz.offset_at(t_2024_fall - 1i64) == edt
+    assert tz.offset_at(t_2024_fall) == est
+
+    // 2026 (footer: 2026-03-08 02:00 EST = 07:00Z, 2026-11-01 02:00 EDT = 06:00Z)
+    assert tz.offset_at(utc_secs(2026, 3u8, 8u8, 6, 59, 59)) == est
+    assert tz.offset_at(utc_secs(2026, 3u8, 8u8, 7, 0, 0)) == edt
+    assert tz.offset_at(utc_secs(2026, 11u8, 1u8, 5, 59, 59)) == edt
+    assert tz.offset_at(utc_secs(2026, 11u8, 1u8, 6, 0, 0)) == est
+
+    // 2045 (post-2038 via footer: 2045-03-12 07:00Z, 2045-11-05 06:00Z)
+    assert tz.offset_at(utc_secs(2045, 3u8, 12u8, 6, 59, 59)) == est
+    assert tz.offset_at(utc_secs(2045, 3u8, 12u8, 7, 0, 0)) == edt
+    assert tz.offset_at(utc_secs(2045, 11u8, 5u8, 5, 59, 59)) == edt
+    assert tz.offset_at(utc_secs(2045, 11u8, 5u8, 6, 0, 0)) == est
+}
+
+test "Australia/Sydney southern-hemisphere POSIX footer across all seasons" {
+    let tz = TimeZone.parse(build_footer_only('2', "AEST-10AEDT,M10.1.0,M4.1.0/3"))?
+    let aest = ZoneInfo { offset_secs: 36_000i32, is_dst: false, abbrev: "AEST" }
+    let aedt = ZoneInfo { offset_secs: 39_600i32, is_dst: true, abbrev: "AEDT" }
+
+    // Jan is DST
+    assert tz.offset_at(utc_secs(2026, 1u8, 15u8, 0, 0, 0)) == aedt
+    // Fall-back: first Sunday of April 2026 is 2026-04-05 03:00 AEDT = 2026-04-04 16:00Z
+    assert tz.offset_at(utc_secs(2026, 4u8, 4u8, 15, 59, 59)) == aedt
+    assert tz.offset_at(utc_secs(2026, 4u8, 4u8, 16, 0, 0)) == aest
+    // Jul is STD
+    assert tz.offset_at(utc_secs(2026, 7u8, 15u8, 0, 0, 0)) == aest
+    // Spring-forward: first Sunday of October 2026 is 2026-10-04 02:00 AEST = 2026-10-03 16:00Z
+    assert tz.offset_at(utc_secs(2026, 10u8, 3u8, 15, 59, 59)) == aest
+    assert tz.offset_at(utc_secs(2026, 10u8, 3u8, 16, 0, 0)) == aedt
+}
+
+test "POSIX Jn, n, Mm.5.d (4 vs 5 Sundays), extended v3 times, and permanent DST" {
+    // Jn (1..=365) never counts Feb 29: J60 is always March 1 in both 2023 and 2024.
+    let jn = TimeZone.parse(build_footer_only('2', "STD0DST-1,J60/2,J300/2"))?
+    assert !jn.offset_at(utc_secs(2023, 3u8, 1u8, 1, 59, 59)).is_dst
+    assert jn.offset_at(utc_secs(2023, 3u8, 1u8, 2, 0, 0)).is_dst
+    assert !jn.offset_at(utc_secs(2024, 2u8, 29u8, 12, 0, 0)).is_dst
+    assert !jn.offset_at(utc_secs(2024, 3u8, 1u8, 1, 59, 59)).is_dst
+    assert jn.offset_at(utc_secs(2024, 3u8, 1u8, 2, 0, 0)).is_dst
+
+    // Zero-based n (0..=365) counts Feb 29: 59 is March 1 in 2023 and Feb 29 in 2024.
+    let j0 = TimeZone.parse(build_footer_only('2', "STD0DST-1,59/2,300/2"))?
+    assert !j0.offset_at(utc_secs(2023, 3u8, 1u8, 1, 59, 59)).is_dst
+    assert j0.offset_at(utc_secs(2023, 3u8, 1u8, 2, 0, 0)).is_dst
+    assert !j0.offset_at(utc_secs(2024, 2u8, 29u8, 1, 59, 59)).is_dst
+    assert j0.offset_at(utc_secs(2024, 2u8, 29u8, 2, 0, 0)).is_dst
+
+    // Mm.5.d last Sunday of March: 2026-03-29 (5 Sundays) vs 2027-03-28 (4 Sundays).
+    let lon = TimeZone.parse(build_footer_only('2', "GMT0BST,M3.5.0/1,M10.5.0"))?
+    assert !lon.offset_at(utc_secs(2026, 3u8, 29u8, 0, 59, 59)).is_dst
+    assert lon.offset_at(utc_secs(2026, 3u8, 29u8, 1, 0, 0)).is_dst
+    assert !lon.offset_at(utc_secs(2027, 3u8, 28u8, 0, 59, 59)).is_dst
+    assert lon.offset_at(utc_secs(2027, 3u8, 28u8, 1, 0, 0)).is_dst
+
+    // v3 negative rule time: America/Nuuk `<-02>2<-01>,M3.5.0/-1,M10.5.0/0`.
+    // 2026 last Sunday of March is 2026-03-29; -1:00 at UTC-2 = 2026-03-29T01:00:00Z.
+    let nuuk = TimeZone.parse(build_footer_only('3', "<-02>2<-01>,M3.5.0/-1,M10.5.0/0"))?
+    assert nuuk.offset_at(utc_secs(2026, 3u8, 29u8, 0, 59, 59))
+        == ZoneInfo { offset_secs: -7200i32, is_dst: false, abbrev: "-02" }
+    assert nuuk.offset_at(utc_secs(2026, 3u8, 29u8, 1, 0, 0))
+        == ZoneInfo { offset_secs: -3600i32, is_dst: true, abbrev: "-01" }
+
+    // v3 >24h rule time: Asia/Jerusalem `IST-2IDT,M3.4.4/26,M10.5.0`.
+    // 2026 4th Thursday of March is 2026-03-26; +26:00 at UTC+2 = 2026-03-27T00:00:00Z.
+    let jer = TimeZone.parse(build_footer_only('3', "IST-2IDT,M3.4.4/26,M10.5.0"))?
+    assert !jer.offset_at(utc_secs(2026, 3u8, 26u8, 23, 59, 59)).is_dst
+    assert jer.offset_at(utc_secs(2026, 3u8, 27u8, 0, 0, 0)).is_dst
+
+    // v3 year-boundary spillover (`-167:59:59` pulls Jan 1 back into late December).
+    let spill = TimeZone.parse(build_footer_only('3', "STD0DST-1,J1/-48,J10/0"))?
+    assert !spill.offset_at(utc_secs(2025, 12u8, 29u8, 23, 59, 59)).is_dst
+    assert spill.offset_at(utc_secs(2025, 12u8, 30u8, 0, 0, 0)).is_dst
+    assert spill.offset_at(utc_secs(2026, 1u8, 1u8, 0, 0, 0)).is_dst
+    assert !spill.offset_at(utc_secs(2026, 1u8, 10u8, 0, 0, 0)).is_dst
+
+    // Permanent DST (`0/0,J365/25` and `J1/0,J365/25`): active all year across non-leap 2023 and leap 2024.
+    let perm_specs: [str; 2] = ["STD0DST-1,0/0,J365/25", "STD0DST-1,J1/0,J365/25"]
+    for spec in perm_specs {
+        let perm = TimeZone.parse(build_footer_only('3', spec))?
+        for t in [
+            utc_secs(2023, 1u8, 1u8, 0, 0, 0),
+            utc_secs(2023, 12u8, 31u8, 23, 59, 59),
+            utc_secs(2024, 1u8, 1u8, 0, 0, 0),
+            utc_secs(2024, 2u8, 29u8, 12, 0, 0),
+            utc_secs(2024, 12u8, 31u8, 23, 59, 59),
+            utc_secs(2025, 1u8, 1u8, 0, 0, 0),
+        ] {
+            assert perm.offset_at(t) == ZoneInfo { offset_secs: 3600i32, is_dst: true, abbrev: "DST" }
+        }
+        assert perm.resolve_local(utc_secs(2025, 1u8, 1u8, 0, 30, 0))
+            == .Unique(ZoneInfo { offset_secs: 3600i32, is_dst: true, abbrev: "DST" })
+    }
+
+    // 2-hour DST shift (Antarctica/Troll) and 45-minute offset (Pacific/Chatham).
+    let troll = TimeZone.parse(build_footer_only('2', "<+00>0<+02>-2,M3.5.0/1,M10.5.0/3"))?
+    assert troll.offset_at(utc_secs(2026, 6u8, 1u8, 0, 0, 0))
+        == ZoneInfo { offset_secs: 7200i32, is_dst: true, abbrev: "+02" }
+    let chatham = TimeZone.parse(build_footer_only('2', "<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45"))?
+    assert chatham.offset_at(utc_secs(2026, 1u8, 1u8, 0, 0, 0))
+        == ZoneInfo { offset_secs: 49_500i32, is_dst: true, abbrev: "+1345" }
+    assert chatham.offset_at(utc_secs(2026, 6u8, 1u8, 0, 0, 0))
+        == ZoneInfo { offset_secs: 45_900i32, is_dst: false, abbrev: "+1245" }
+}
+
+test "resolve_local and resolve_civil detect Unique, Gap, and Ambiguous including handoff" {
+    let ny = TimeZone.parse(build_footer_only('2', "EST5EDT,M3.2.0,M11.1.0"))?
+    let est = ZoneInfo { offset_secs: -18_000i32, is_dst: false, abbrev: "EST" }
+    let edt = ZoneInfo { offset_secs: -14_400i32, is_dst: true, abbrev: "EDT" }
+
+    // Unique
+    assert ny.resolve_local(utc_secs(2026, 3u8, 8u8, 1, 59, 59)) == .Unique(est.clone())
+    assert ny.resolve_local(utc_secs(2026, 3u8, 8u8, 3, 0, 0)) == .Unique(edt.clone())
+
+    // Spring-forward gap: 2026-03-08 02:30 does not exist.
+    assert ny.resolve_local(utc_secs(2026, 3u8, 8u8, 2, 0, 0))
+        == .Gap { before: est.clone(), after: edt.clone(), gap_secs: 3600i64 }
+    assert ny.resolve_local(utc_secs(2026, 3u8, 8u8, 2, 30, 0))
+        == .Gap { before: est.clone(), after: edt.clone(), gap_secs: 3600i64 }
+    assert ny.resolve_local(utc_secs(2026, 3u8, 8u8, 2, 59, 59))
+        == .Gap { before: est.clone(), after: edt.clone(), gap_secs: 3600i64 }
+
+    // Fall-back fold: 2026-11-01 01:30 occurs twice (EDT earlier, EST later).
+    assert ny.resolve_local(utc_secs(2026, 11u8, 1u8, 0, 59, 59)) == .Unique(edt.clone())
+    assert ny.resolve_local(utc_secs(2026, 11u8, 1u8, 1, 0, 0))
+        == .Ambiguous { earlier: edt.clone(), later: est.clone() }
+    assert ny.resolve_local(utc_secs(2026, 11u8, 1u8, 1, 30, 0))
+        == .Ambiguous { earlier: edt.clone(), later: est.clone() }
+    assert ny.resolve_local(utc_secs(2026, 11u8, 1u8, 2, 0, 0)) == .Unique(est.clone())
+
+    // resolve_civil delegates cleanly using std.time.DateTime.
+    let gap_dt = std.time.DateTime {
+        date: std.time.date(2026, std.time.Month(3u8), std.time.Day(8u8))?,
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour(2u8),
+            minute: std.time.Minute(30u8),
+            second: std.time.Second(0u8),
+            nano: std.time.Nano(0u32),
+        },
+    }
+    assert ny.resolve_civil(gap_dt) == .Gap { before: est.clone(), after: edt.clone(), gap_secs: 3600i64 }
+
+    // date_time_at maps a UTC Timestamp into local time.
+    let ts = std.time.Timestamp { ns: utc_secs(2026, 3u8, 8u8, 7, 0, 0) * 1_000_000_000i64 }
+    let local_dt = ny.date_time_at(ts)
+    assert local_dt.date.year == 2026 && local_dt.date.month == 3u8 && local_dt.date.day == 8u8
+    assert local_dt.time.hour == 3u8 && local_dt.time.minute == 0u8
+}
+
+test "resolve_local detects explicit-to-footer handoff gap and fold" {
+    let chars: [u8; 12] = ['U', 'T', 'C', 0u8, 'D', 'S', 'T', 0u8, '+', '0', '2', 0u8]
+    let types: [TtSpec; 3] = [
+        TtSpec { utoff: 0i32, is_dst: false, desig_idx: 0u8 },
+        TtSpec { utoff: 3600i32, is_dst: true, desig_idx: 4u8 },
+        TtSpec { utoff: 7200i32, is_dst: false, desig_idx: 8u8 },
+    ]
+    let handoff: i64 = utc_secs(2030, 1u8, 1u8, 0, 0, 0)
+    // Before handoff: type 0 UTC (0). At handoff: transitions to +02 (7200), matching footer "<+02>-2" -> 2h gap.
+    let tz_gap = TimeZone.parse(build_v2plus('2', [handoff], [2u8], types, chars, "<+02>-2"))?
+    assert tz_gap.resolve_local(handoff + 3600i64) == .Gap {
+        before: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" },
+        after: ZoneInfo { offset_secs: 7200i32, is_dst: false, abbrev: "+02" },
+        gap_secs: 7200i64,
+    }
+    // Before handoff: DST (+3600). At handoff: transitions to UTC (0), matching footer "UTC0" -> 1h fold.
+    let tz_fold = TimeZone.parse(
+        build_v2plus('2', [handoff - 86_400i64, handoff], [1u8, 0u8], types, chars, "UTC0"),
+    )?
+    assert tz_fold.resolve_local(handoff + 1800i64) == .Ambiguous {
+        earlier: ZoneInfo { offset_secs: 3600i32, is_dst: true, abbrev: "DST" },
+        later: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" },
+    }
+    // Mismatched footer vs final explicit transition fails InvalidFooter (RFC 8536/9636 §3.3).
+    assert expect_err(build_v2plus('2', [handoff], [0u8], types, chars, "<+02>-2")) == .Some(.InvalidFooter)
+    assert expect_err(build_v2plus('2', [handoff], [0u8], types, chars, "GMT0")) == .Some(.InvalidFooter)
+}
+
+test "extreme i64 timestamps never overflow or panic" {
+    let ny = TimeZone.parse(build_footer_only('2', "EST5EDT,M3.2.0,M11.1.0"))?
+    for t in [std.i64.MIN, std.i64.MIN + 1i64, -2_208_988_800i64, 0i64, std.i64.MAX - 1i64, std.i64.MAX] {
+        let info = ny.offset_at(t)
+        assert info.offset_secs == -18_000i32 || info.offset_secs == -14_400i32
+        let res = ny.resolve_local(t)
+        assert (res is .Unique(_)) || (res is .Ambiguous { .. }) || (res is .Gap { .. })
+    }
+    // 400-year periodicity check across i64 boundary.
+    let cycle: i64 = 12_622_780_800i64
+    let sample: i64 = utc_secs(2026, 7u8, 4u8, 12, 0, 0)
+    assert ny.offset_at(sample) == ny.offset_at(sample + cycle * 100_000i64)
+}
+
+test "malformed TZif inputs fail cleanly with typed TzError" {
+    // Truncated / empty
+    assert expect_err([]) == .Some(.Truncated)
+    assert expect_err("TZif") == .Some(.Truncated)
+
+    // Bad magic
+    let bad_magic = build_v1([], [], [TtSpec { utoff: 0i32, is_dst: false, desig_idx: 0u8 }], [0u8])
+    bad_magic[0u64] = 'X'
+    assert expect_err(bad_magic) == .Some(.BadMagic)
+
+    // Unsupported version
+    let bad_ver = build_v1([], [], [TtSpec { utoff: 0i32, is_dst: false, desig_idx: 0u8 }], [0u8])
+    bad_ver[4u64] = '9'
+    assert expect_err(bad_ver) == .Some(.UnsupportedVersion)
+
+    // typecnt == 0
+    let w0 = std.bytes.Writer.new()
+    push_header(mut w0, 0u8, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32)
+    assert expect_err(w0.view_of()) == .Some(.InvalidHeader)
+
+    // charcnt == 0
+    let w1 = std.bytes.Writer.new()
+    push_header(mut w1, 0u8, 0u32, 0u32, 0u32, 0u32, 1u32, 0u32)
+    assert expect_err(w1.view_of()) == .Some(.InvalidHeader)
+
+    // isutcnt mismatch
+    let w2 = std.bytes.Writer.new()
+    push_header(mut w2, 0u8, 2u32, 0u32, 0u32, 0u32, 1u32, 1u32)
+    assert expect_err(w2.view_of()) == .Some(.InvalidHeader)
+
+    // Huge header count overflow check (must fail before allocating)
+    let w3 = std.bytes.Writer.new()
+    push_header(mut w3, 0u8, 0u32, 0u32, std.u32.MAX, std.u32.MAX, 1u32, 1u32)
+    assert expect_err(w3.view_of()) == .Some(.Truncated)
+
+    // Truncated body
+    let trunc = build_v1([10i32], [0u8], [TtSpec { utoff: 0i32, is_dst: false, desig_idx: 0u8 }], [0u8])
+    assert expect_err(trunc[0u64..trunc.len() - 1u64]) == .Some(.Truncated)
+
+    // Trailing data in v1
+    let trail = build_v1([], [], [TtSpec { utoff: 0i32, is_dst: false, desig_idx: 0u8 }], [0u8])
+    trail.push(0u8)
+    assert expect_err(trail) == .Some(.TrailingData)
+
+    // Unsorted and duplicate transitions
+    let tt = [TtSpec { utoff: 0i32, is_dst: false, desig_idx: 0u8 }]
+    assert expect_err(build_v1([20i32, 10i32], [0u8, 0u8], tt, [0u8])) == .Some(.UnsortedTransitions)
+    assert expect_err(build_v1([20i32, 20i32], [0u8, 0u8], tt, [0u8])) == .Some(.UnsortedTransitions)
+
+    // Out-of-range type_idx
+    assert expect_err(build_v1([10i32], [1u8], tt, [0u8])) == .Some(.InvalidTypeIndex)
+
+    // utoff == i32.MIN
+    assert expect_err(build_v1([], [], [TtSpec { utoff: std.i32.MIN, is_dst: false, desig_idx: 0u8 }], [0u8]))
+        == .Some(.InvalidOffset)
+
+    // Invalid isdst == 2
+    let bad_dst = build_v1([], [], tt, [0u8])
+    bad_dst[44u64 + 4u64] = 2u8
+    assert expect_err(bad_dst) == .Some(.InvalidIsDst)
+
+    // Out-of-range desigidx
+    assert expect_err(build_v1([], [], [TtSpec { utoff: 0i32, is_dst: false, desig_idx: 2u8 }], ['A', 0u8]))
+        == .Some(.InvalidDesigIndex)
+
+    // Missing NUL terminator (including unreferenced trailing non-NUL byte)
+    assert expect_err(build_v1([], [], tt, ['U', 'T', 'C'])) == .Some(.UnterminatedAbbrev)
+    assert expect_err(build_v1([], [], tt, ['U', 'T', 'C', 0u8, 'X'])) == .Some(.UnterminatedAbbrev)
+
+    // typecnt > 256 rejected with InvalidHeader (prevents allocation amplification; type_idx is u8)
+    let w257 = std.bytes.Writer.new()
+    push_header(mut w257, 0u8, 0u32, 0u32, 0u32, 0u32, 257u32, 1u32)
+    assert expect_err(w257.view_of()) == .Some(.InvalidHeader)
+
+    // typecnt == 256 sharing one long designation parses in O(bytes.len()) without blowup
+    let w256 = std.bytes.Writer.new()
+    let long_len: u32 = 4096u32
+    push_header(mut w256, 0u8, 0u32, 0u32, 0u32, 0u32, 256u32, long_len)
+    for _ in 0u64..256u64 {
+        w256.push_u32_be(0u32)
+        w256.push_u8(0u8)
+        w256.push_u8(0u8)
+    }
+    for _ in 0u64..(long_len.to_u64() - 1u64) {
+        w256.push_u8('A')
+    }
+    w256.push_u8(0u8)
+    let tz256 = TimeZone.parse(w256.view_of())?
+    assert tz256.offset_at(0i64).abbrev.len() == (long_len.to_u64() - 1u64)
+
+    // Long designation crossing byte 256 that starts on a UTF-8 continuation byte is rejected
+    let w_cont = std.bytes.Writer.new()
+    push_header(mut w_cont, 0u8, 0u32, 0u32, 0u32, 0u32, 2u32, 300u32)
+    w_cont.push_u32_be(0u32); w_cont.push_u8(0u8); w_cont.push_u8(0u8)
+    w_cont.push_u32_be(0u32); w_cont.push_u8(0u8); w_cont.push_u8(1u8)
+    w_cont.push_u8(0xc3u8) // start of 'é'
+    w_cont.push_u8(0xa9u8) // continuation byte
+    for _ in 0u64..297u64 { w_cont.push_u8('A') }
+    w_cont.push_u8(0u8)
+    assert expect_err(w_cont.view_of()) == .Some(.InvalidAbbrev)
+
+    // Invalid UTF-8 designation
+    assert expect_err(build_v1([], [], tt, [0xffu8, 0xfeu8, 0u8])) == .Some(.InvalidAbbrev)
+
+    // Mismatched v2 header version
+    let bad_v2 = build_footer_only('2', "UTC0")
+    bad_v2[44u64 + 7u64 + 4u64] = '3'
+    assert expect_err(bad_v2) == .Some(.UnsupportedVersion)
+
+    // Missing trailing newline on footer
+    let no_nl = build_footer_only('2', "UTC0")
+    assert expect_err(no_nl[0u64..no_nl.len() - 1u64]) == .Some(.InvalidFooter)
+
+    // Missing leading newline on footer
+    let bad_nl = build_footer_only('2', "UTC0")
+    bad_nl[bad_nl.len() - 6u64] = ' '
+    assert expect_err(bad_nl) == .Some(.InvalidFooter)
+
+    // Malformed POSIX TZ footers
+    for spec in [
+        "UT0",
+        "EST",
+        "EST25",
+        "EST5:60",
+        "EST5:",
+        "EST5EDT",
+        "EST5EDT,M3.2.0",
+        "EST5EDT,M13.1.0,M11.1.0",
+        "EST5EDT,M3.6.0,M11.1.0",
+        "EST5EDT,M3.1.7,M11.1.0",
+        "EST5EDT,J0,J365",
+        "EST5EDT,J366,J365",
+        "EST5EDT,366,0",
+        "<+5>-5",
+        "<+05>-5x",
+        "EST5:3",
+        "EST5:30:7",
+        "EST5EDT,M3.2.0/2:5,M11.1.0",
+        "EST5EDT,M3.2.0/2:05:7,M11.1.0",
+        "EST5EDT,M3.2.0,M11.1.0,extra",
+    ] {
+        assert expect_err(build_footer_only('2', spec)) == .Some(.InvalidFooter)
+    }
+
+    // v2+ rejects out-of-range rule hours, invalid minutes/seconds, and bare signs.
+    let vers: [u8; 3] = ['2', '3', '4']
+    for ver in vers {
+        for spec in [
+            "EST5EDT,M3.2.0/168,M11.1.0",
+            "EST5EDT,M3.2.0/-168,M11.1.0",
+            "EST5EDT,M3.2.0/+168,M11.1.0",
+            "EST5EDT,M3.2.0/25:60,M11.1.0",
+            "EST5EDT,M3.2.0/25:00:60,M11.1.0",
+            "EST5EDT,M3.2.0/+,M11.1.0",
+            "EST5EDT,M3.2.0/-,M11.1.0",
+            "EST5EDT,M3.2.0,M11.1.0/168",
+            "EST5EDT,M3.2.0,M11.1.0/25:60",
+        ] {
+            assert expect_err(build_footer_only(ver, spec)) == .Some(.InvalidFooter)
+        }
+    }
+}
+
+test "leap seconds, isstd/isut indicators, negative DST, and timestamp edges" {
+    // v1 with leapcnt != 0 is rejected (UNIX leap time, not POSIX Unix seconds).
+    let w1_leap = std.bytes.Writer.new()
+    push_header(mut w1_leap, 0u8, 0u32, 0u32, 1u32, 0u32, 1u32, 4u32)
+    w1_leap.push_u32_be(3600u32)
+    w1_leap.push_u8(0u8)
+    w1_leap.push_u8(0u8)
+    w1_leap.push_bytes("CET")
+    w1_leap.push_u8(0u8)
+    w1_leap.push_u32_be(78_796_800u32)
+    w1_leap.push_u32_be(1u32)
+    assert expect_err(w1_leap.view_of()) == .Some(.UnsupportedLeapSeconds)
+
+    // v2 with leapcnt != 0 in the v2 block is also rejected.
+    let w2_leap = std.bytes.Writer.new()
+    push_header(mut w2_leap, '2', 0u32, 0u32, 0u32, 0u32, 1u32, 1u32)
+    w2_leap.push_u32_be(0u32); w2_leap.push_u8(0u8); w2_leap.push_u8(0u8); w2_leap.push_u8(0u8)
+    push_header(mut w2_leap, '2', 0u32, 0u32, 1u32, 0u32, 1u32, 4u32)
+    w2_leap.push_u32_be(0u32); w2_leap.push_u8(0u8); w2_leap.push_u8(0u8)
+    w2_leap.push_bytes("UTC"); w2_leap.push_u8(0u8)
+    w2_leap.push_u64_be(78_796_800u64); w2_leap.push_u32_be(1u32)
+    w2_leap.push_bytes("\nJST-9\n")
+    assert expect_err(w2_leap.view_of()) == .Some(.UnsupportedLeapSeconds)
+
+    // Valid v1 with isstd = 1, isut = 1.
+    let w1 = std.bytes.Writer.new()
+    push_header(mut w1, 0u8, 1u32, 1u32, 0u32, 0u32, 1u32, 4u32)
+    w1.push_u32_be(3600u32); w1.push_u8(0u8); w1.push_u8(0u8)
+    w1.push_bytes("CET"); w1.push_u8(0u8)
+    w1.push_u8(1u8) // isstd
+    w1.push_u8(1u8) // isut
+    let v1_bytes = w1.into_vec()
+    let tz1 = TimeZone.parse(v1_bytes)?
+    assert tz1.offset_at(0i64) == ZoneInfo { offset_secs: 3600i32, is_dst: false, abbrev: "CET" }
+
+    // Invalid isstd/isut indicator bytes (> 1) and isut == 1 with isstd == 0 (RFC 8536/9636 §3.2).
+    let bad_std = v1_bytes.clone()
+    bad_std[bad_std.len() - 2u64] = 2u8
+    assert expect_err(bad_std) == .Some(.InvalidIndicator)
+    let bad_ut = v1_bytes.clone()
+    bad_ut[bad_ut.len() - 1u64] = 2u8
+    assert expect_err(bad_ut) == .Some(.InvalidIndicator)
+    let bad_pair = v1_bytes.clone()
+    bad_pair[bad_pair.len() - 2u64] = 0u8 // isstd = 0, isut = 1
+    assert expect_err(bad_pair) == .Some(.InvalidIndicator)
+
+    // isut == 1 when isstdcnt == 0 is also rejected; isut == 0 when isstdcnt == 0 is accepted.
+    let w_nostd = std.bytes.Writer.new()
+    push_header(mut w_nostd, 0u8, 1u32, 0u32, 0u32, 0u32, 1u32, 4u32)
+    w_nostd.push_u32_be(0u32); w_nostd.push_u8(0u8); w_nostd.push_u8(0u8)
+    w_nostd.push_bytes("UTC"); w_nostd.push_u8(0u8)
+    w_nostd.push_u8(1u8)
+    let nostd_bytes = w_nostd.into_vec()
+    assert expect_err(nostd_bytes) == .Some(.InvalidIndicator)
+    nostd_bytes[nostd_bytes.len() - 1u64] = 0u8
+    assert TimeZone.parse(nostd_bytes)?.offset_at(0i64).offset_secs == 0i32
+
+    // v2 with skipped v1 leap record + valid v2 (leapcnt = 0, isstd = 1, isut = 1) + footer.
+    let w2 = std.bytes.Writer.new()
+    push_header(mut w2, '2', 0u32, 0u32, 1u32, 0u32, 1u32, 1u32)
+    w2.push_u32_be(0u32); w2.push_u8(0u8); w2.push_u8(0u8); w2.push_u8(0u8)
+    w2.push_u32_be(78_796_800u32); w2.push_u32_be(1u32) // skipped v1 leap record
+    push_header(mut w2, '2', 1u32, 1u32, 0u32, 0u32, 1u32, 4u32)
+    w2.push_u32_be(0u32); w2.push_u8(0u8); w2.push_u8(0u8)
+    w2.push_bytes("UTC"); w2.push_u8(0u8)
+    w2.push_u8(1u8) // isstd
+    w2.push_u8(1u8) // isut
+    w2.push_bytes("\nJST-9\n")
+    let tz2 = TimeZone.parse(w2.into_vec())?
+    assert tz2.offset_at(0i64) == ZoneInfo { offset_secs: 32_400i32, is_dst: false, abbrev: "JST" }
+
+    // isstdcnt mismatch
+    let wm = std.bytes.Writer.new()
+    push_header(mut wm, 0u8, 0u32, 2u32, 0u32, 0u32, 1u32, 1u32)
+    assert expect_err(wm.view_of()) == .Some(.InvalidHeader)
+
+    // Embedded NUL and newline inside footer
+    let nul_footer = build_footer_only('2', "UTC0")
+    nul_footer[nul_footer.len() - 3u64] = 0u8
+    assert expect_err(nul_footer) == .Some(.InvalidFooter)
+    let nl_footer = build_footer_only('2', "UTC0")
+    nl_footer[nl_footer.len() - 3u64] = '\n'
+    assert expect_err(nl_footer) == .Some(.InvalidFooter)
+
+    // Negative DST (Ireland-style): IST (+1) in summer, GMT (0, POSIX dst) in winter.
+    let ie = TimeZone.parse(build_footer_only('2', "IST-1GMT0,M10.5.0,M3.5.0/1"))?
+    assert ie.offset_at(utc_secs(2026, 1u8, 15u8, 0, 0, 0))
+        == ZoneInfo { offset_secs: 0i32, is_dst: true, abbrev: "GMT" }
+    assert ie.offset_at(utc_secs(2026, 7u8, 15u8, 0, 0, 0))
+        == ZoneInfo { offset_secs: 3600i32, is_dst: false, abbrev: "IST" }
+
+    // offset_at_timestamp handles sub-second negative floor and i64.MIN.
+    assert tz2.offset_at_timestamp(std.time.Timestamp { ns: -1i64 }).offset_secs == 32_400i32
+    assert tz2.offset_at_timestamp(std.time.Timestamp { ns: std.i64.MIN }).offset_secs == 32_400i32
+}
+
+test "resolve_local handles i64.MIN transition gap and >i32.MAX gap_secs without overflow" {
+    let chars: [u8; 8] = ['L', 'O', 'W', 0u8, 'H', 'I', 'G', 0u8]
+    let types: [TtSpec; 2] = [
+        TtSpec { utoff: -2_000_000_000i32, is_dst: false, desig_idx: 0u8 },
+        TtSpec { utoff: 2_000_000_000i32, is_dst: false, desig_idx: 4u8 },
+    ]
+    let tz_min = TimeZone.parse(build_v2plus('2', [std.i64.MIN], [1u8], types, chars, ""))?
+    assert tz_min.resolve_local(std.i64.MIN) == .Gap {
+        before: ZoneInfo { offset_secs: -2_000_000_000i32, is_dst: false, abbrev: "LOW" },
+        after: ZoneInfo { offset_secs: 2_000_000_000i32, is_dst: false, abbrev: "HIG" },
+        gap_secs: 4_000_000_000i64,
+    }
+}
+
+priv fn assert_offset_matches_resolve(tz: TimeZone, t: i64) {
+    let info = tz.offset_at(t)
+    let local_s: i64 = t + info.offset_secs.to_i64()
+    let r = tz.resolve_local(local_s)
+    let ok: bool = match r {
+        .Unique(z) => z == info,
+        .Ambiguous { earlier, later } => earlier == info || later == info,
+        .Gap { .. } => false,
+    }
+    assert ok
+}
+
+test "POSIX rules swapping start/end order across years stay continuous and consistent" {
+    // STD0DST,M3.1.0,M3.1.1:
+    // 2021: end Mon 2021-03-01 01:00Z, start Sun 2021-03-07 02:00Z
+    // 2022: start Sun 2022-03-06 02:00Z, end Mon 2022-03-07 01:00Z
+    // Must stay DST continuously from 2021-03-07 02:00Z through 2022-03-07 01:00Z (no Jan 1 flip).
+    let sw1 = TimeZone.parse(build_footer_only('2', "STD0DST,M3.1.0,M3.1.1"))?
+    let std1 = ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "STD" }
+    let dst1 = ZoneInfo { offset_secs: 3600i32, is_dst: true, abbrev: "DST" }
+    assert sw1.offset_at(utc_secs(2021, 3u8, 1u8, 1, 0, 0)) == std1
+    assert sw1.offset_at(utc_secs(2021, 3u8, 7u8, 1, 59, 59)) == std1
+    for t in [
+        utc_secs(2021, 3u8, 7u8, 2, 0, 0),
+        utc_secs(2021, 6u8, 1u8, 0, 0, 0),
+        utc_secs(2021, 12u8, 31u8, 23, 59, 59),
+        utc_secs(2022, 1u8, 1u8, 0, 0, 0),
+        utc_secs(2022, 1u8, 15u8, 12, 0, 0),
+        utc_secs(2022, 3u8, 6u8, 12, 0, 0),
+        utc_secs(2022, 3u8, 7u8, 0, 59, 59),
+    ] {
+        assert sw1.offset_at(t) == dst1
+        assert_offset_matches_resolve(sw1, t)
+    }
+    assert sw1.offset_at(utc_secs(2022, 3u8, 7u8, 1, 0, 0)) == std1
+    assert sw1.resolve_local(utc_secs(2022, 1u8, 15u8, 13, 0, 0)) == .Unique(dst1)
+
+    // EST5EDT,M2.5.1,M2.4.3:
+    // 2027: start Mon 2027-02-22 07:00Z, end Wed 2027-02-24 06:00Z
+    // 2028: end Wed 2028-02-23 06:00Z, start Mon 2028-02-28 07:00Z
+    // 2029: start Mon 2029-02-26 07:00Z, end Wed 2029-02-28 06:00Z
+    let sw2 = TimeZone.parse(build_footer_only('2', "EST5EDT,M2.5.1,M2.4.3"))?
+    let est = ZoneInfo { offset_secs: -18_000i32, is_dst: false, abbrev: "EST" }
+    let edt = ZoneInfo { offset_secs: -14_400i32, is_dst: true, abbrev: "EDT" }
+    for t in [
+        utc_secs(2027, 12u8, 31u8, 23, 59, 59),
+        utc_secs(2028, 1u8, 1u8, 0, 0, 0),
+        utc_secs(2028, 2u8, 28u8, 6, 59, 59),
+    ] {
+        assert sw2.offset_at(t) == est
+        assert_offset_matches_resolve(sw2, t)
+    }
+    for t in [
+        utc_secs(2028, 2u8, 28u8, 7, 0, 0),
+        utc_secs(2028, 12u8, 31u8, 23, 59, 59),
+        utc_secs(2029, 1u8, 1u8, 0, 0, 0),
+        utc_secs(2029, 1u8, 2u8, 0, 0, 0),
+        utc_secs(2029, 2u8, 28u8, 5, 59, 59),
+    ] {
+        assert sw2.offset_at(t) == edt
+        assert_offset_matches_resolve(sw2, t)
+    }
+    assert sw2.offset_at(utc_secs(2029, 2u8, 28u8, 6, 0, 0)) == est
+
+    // Equal start == end instant tie-break and symmetric permanent STD stay consistent.
+    let eq_tz = TimeZone.parse(build_footer_only('2', "STD0DST0,M3.1.0/02:00,M3.1.0/02:00"))?
+    let t_eq: i64 = utc_secs(2026, 3u8, 1u8, 2, 0, 0)
+    assert eq_tz.offset_at(t_eq - 1i64) == ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "STD" }
+    assert eq_tz.offset_at(t_eq) == ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "STD" }
+    assert_offset_matches_resolve(eq_tz, t_eq - 1i64)
+    assert_offset_matches_resolve(eq_tz, t_eq)
+    let perm_std = TimeZone.parse(build_footer_only('3', "STD0DST-1,J365/23,J1/0"))?
+    assert !perm_std.offset_at(utc_secs(2024, 1u8, 1u8, 0, 0, 0)).is_dst
+    assert !perm_std.offset_at(utc_secs(2024, 7u8, 1u8, 0, 0, 0)).is_dst
+    assert_offset_matches_resolve(perm_std, utc_secs(2024, 1u8, 1u8, 0, 0, 0))
+}
+
+test "POSIX same-year start == end ties match glibc/macOS STD behavior and merge cleanly" {
+    let std0 = ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "STD" }
+    let dst1 = ZoneInfo { offset_secs: 3600i32, is_dst: true, abbrev: "DST" }
+
+    // STD0DST-1,M3.4.0/2,M3.5.0/3:
+    // 2026 has 5 Sundays (Mar 22 -> Mar 29); 2027, 2028, 2029 have 4 Sundays (s == e, empty DST).
+    let mar = TimeZone.parse(build_footer_only('2', "STD0DST-1,M3.4.0/2,M3.5.0/3"))?
+    assert mar.offset_at(utc_secs(2026, 3u8, 22u8, 1, 59, 59)) == std0
+    assert mar.offset_at(utc_secs(2026, 3u8, 22u8, 2, 0, 0)) == dst1
+    assert mar.offset_at(utc_secs(2026, 3u8, 29u8, 1, 59, 59)) == dst1
+    assert mar.offset_at(utc_secs(2026, 3u8, 29u8, 2, 0, 0)) == std0
+    for t in [
+        utc_secs(2027, 3u8, 28u8, 1, 59, 59),
+        utc_secs(2027, 3u8, 28u8, 2, 0, 0),
+        utc_secs(2027, 7u8, 1u8, 0, 0, 0),
+        utc_secs(2028, 1u8, 1u8, 0, 0, 0),
+        utc_secs(2028, 3u8, 26u8, 2, 0, 0),
+        utc_secs(2028, 7u8, 1u8, 0, 0, 0),
+        utc_secs(2029, 1u8, 1u8, 0, 0, 0),
+        utc_secs(2029, 3u8, 25u8, 2, 0, 0),
+    ] {
+        assert mar.offset_at(t) == std0
+        assert mar.resolve_local(t) == .Unique(std0.clone())
+    }
+    // 2030 has 5 Sundays in March (Mar 24 -> Mar 31): DST resumes cleanly.
+    assert mar.offset_at(utc_secs(2030, 3u8, 24u8, 2, 0, 0)) == dst1
+    assert mar.offset_at(utc_secs(2030, 3u8, 31u8, 2, 0, 0)) == std0
+
+    // STD0DST-1,M2.4.0/2,M2.5.0/3: ties in 2024, 2026, 2028 (previous 5-Sunday Feb was 2004, next is 2032).
+    let feb = TimeZone.parse(build_footer_only('2', "STD0DST-1,M2.4.0/2,M2.5.0/3"))?
+    for t in [
+        utc_secs(2024, 2u8, 25u8, 2, 0, 0),
+        utc_secs(2026, 2u8, 22u8, 2, 0, 0),
+        utc_secs(2026, 7u8, 1u8, 0, 0, 0),
+        utc_secs(2028, 2u8, 27u8, 2, 0, 0),
+        utc_secs(2028, 7u8, 1u8, 0, 0, 0),
+    ] {
+        assert feb.offset_at(t) == std0
+        assert feb.resolve_local(t) == .Unique(std0.clone())
+    }
+    assert feb.offset_at(utc_secs(2032, 2u8, 22u8, 2, 0, 0)) == dst1
+    assert feb.offset_at(utc_secs(2032, 2u8, 29u8, 2, 0, 0)) == std0
+
+    // Southern-style tie (STD0DST-1,M3.5.0/2,M3.4.0/3): 2026 has e < s; 2027 ties (empty STD gap) -> stays DST.
+    let south_tie = TimeZone.parse(build_footer_only('2', "STD0DST-1,M3.5.0/2,M3.4.0/3"))?
+    for t in [
+        utc_secs(2027, 3u8, 28u8, 1, 59, 59),
+        utc_secs(2027, 3u8, 28u8, 2, 0, 0),
+        utc_secs(2027, 7u8, 1u8, 0, 0, 0),
+    ] {
+        assert south_tie.offset_at(t) == dst1
+        assert south_tie.resolve_local(t + 3600i64) == .Unique(dst1.clone())
+    }
+
+    // Constant-tie rule across all 400 years stays STD everywhere (matches glibc and macOS libc).
+    let always_tie = TimeZone.parse(build_footer_only('2', "STD0DST-1,M3.1.0/2,M3.1.0/3"))?
+    for t in [
+        utc_secs(2026, 3u8, 1u8, 1, 59, 59),
+        utc_secs(2026, 3u8, 1u8, 2, 0, 0),
+        utc_secs(2026, 7u8, 1u8, 0, 0, 0),
+        utc_secs(2027, 1u8, 1u8, 0, 0, 0),
+    ] {
+        assert always_tie.offset_at(t) == std0
+        assert always_tie.resolve_local(t) == .Unique(std0.clone())
+    }
+}
+
+test "resolve_local with many dense transitions and large shared designation returns exact results" {
+    let w = std.bytes.Writer.new()
+    let n_trans: u32 = 101u32
+    let long_len: u32 = 4096u32
+    push_header(mut w, 0u8, 0u32, 0u32, 0u32, n_trans, 2u32, long_len)
+    // 100 dense transitions at t = 1000..1099 alternating +0 (type 0) and +3600 (type 1), ending
+    // on +3600 at t = 1099, followed by a fall-back to +0 at t = 10_000.
+    for i in 0u64..100u64 {
+        w.push_u32_be((1000u64 + i).to_u32())
+    }
+    w.push_u32_be(10_000u32)
+    for i in 0u64..100u64 {
+        w.push_u8((i % 2u64).to_u8())
+    }
+    w.push_u8(0u8)
+    // type 0: offset 0, desig_idx 0 (4095 'A's)
+    w.push_u32_be(0u32); w.push_u8(0u8); w.push_u8(0u8)
+    // type 1: offset 3600, desig_idx 1 (4094 'A's)
+    w.push_u32_be(3600u32); w.push_u8(1u8); w.push_u8(1u8)
+    for _ in 0u64..(long_len.to_u64() - 1u64) {
+        w.push_u8('A')
+    }
+    w.push_u8(0u8)
+
+    let tz = TimeZone.parse(w.view_of())?
+    // Well before first transition: unique type 0.
+    match tz.resolve_local(500i64) {
+        .Unique(z) => assert z.offset_secs == 0i32 && z.abbrev.len() == 4095u64,
+        _ => assert false,
+    }
+    // Well after last transition: unique type 0.
+    match tz.resolve_local(20_000i64) {
+        .Unique(z) => assert z.offset_secs == 0i32 && z.abbrev.len() == 4095u64,
+        _ => assert false,
+    }
+    // Inside the fall-back fold at t = 10_000 (local [10_000, 13_600)): Ambiguous (earlier +3600, later +0).
+    match tz.resolve_local(11_000i64) {
+        .Ambiguous { earlier, later } => {
+            assert earlier.offset_secs == 3600i32 && earlier.abbrev.len() == 4094u64
+            assert later.offset_secs == 0i32 && later.abbrev.len() == 4095u64
+        }
+        _ => assert false,
+    }
+    // Inside the skipped 1-hour band right after the dense cluster (e.g. local = 2500):
+    // type 0 ends at t=1099 (local 1099 < 2500), type 1 starts at t=1001 (local 4601 > 2500) -> Gap.
+    match tz.resolve_local(2500i64) {
+        .Gap { before, after, gap_secs } => {
+            assert before.offset_secs == 0i32 && before.abbrev.len() == 4095u64
+            assert after.offset_secs == 3600i32 && after.abbrev.len() == 4094u64
+            assert gap_secs == 3600i64
+        }
+        _ => assert false,
+    }
+}
+
+test "POSIX footer designation and offset enforce ASCII alpha/digit boundaries" {
+    let tz_ok = TimeZone.parse(build_footer_only('2', "<Az09+->-5:30").view_of())?
+    let info = tz_ok.offset_at(0i64)
+    assert info.abbrev == "Az09+-" && info.offset_secs == 19_800i32
+    let tz_plain = TimeZone.parse(build_footer_only('2', "AzZ0").view_of())?
+    assert tz_plain.offset_at(0i64).abbrev == "AzZ"
+    assert expect_err(build_footer_only('2', "AB@0")) == .Some(.InvalidFooter)
+    assert expect_err(build_footer_only('2', "AB[0")) == .Some(.InvalidFooter)
+    assert expect_err(build_footer_only('2', "AB`0")) == .Some(.InvalidFooter)
+    assert expect_err(build_footer_only('2', "AB{0")) == .Some(.InvalidFooter)
+    assert expect_err(build_footer_only('2', "<AB/>0")) == .Some(.InvalidFooter)
+    assert expect_err(build_footer_only('2', "<AB:>0")) == .Some(.InvalidFooter)
+    assert expect_err(build_footer_only('2', "UTC:0")) == .Some(.InvalidFooter)
+    assert expect_err(build_footer_only('2', "UTC/0")) == .Some(.InvalidFooter)
+}
+
+test "posix_intervals_near closes final interval on ev_len rather than array capacity" {
+    let shift: i64 = -200_000_000i64
+    let last_t: i64 = utc_secs(1972, 1u8, 1u8, 0, 0, 0) + shift
+    let tie_rule = PosixRule { date: .Julian0(0u16), time_secs: shift }
+    let d_tie = PosixDst {
+        info: ZoneInfo { offset_secs: 0i32, is_dst: true, abbrev: "DST" },
+        start: tie_rule,
+        end: tie_rule,
+    }
+    let (tie_evs, tie_len) = posix_events_for_years(d_tie, 0i32, 1967i32, 1972i32)
+    assert tie_len == 6u64 && tie_evs[5u64].t == last_t && !tie_evs[5u64].into_dst
+
+    let f_tie = PosixTz {
+        raw: "",
+        std_info: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "STD" },
+        dst: .Some(d_tie),
+    }
+    // Before checking ev_len, i == 6 read the zero-filled padding slot evs[6].t == 0,
+    // yielding end_inf == false at local_secs == 0 and dropping the interval at local_secs == 1.
+    let at_zero: Vec<PosixInterval> = posix_intervals_near(f_tie, 0i64, false, 0i64)
+    assert at_zero.len() == 1u64
+    assert !at_zero[0u64].start_inf && at_zero[0u64].start == last_t
+    assert at_zero[0u64].end_inf && !at_zero[0u64].is_dst
+
+    let at_one: Vec<PosixInterval> = posix_intervals_near(f_tie, 1i64, false, 0i64)
+    assert at_one.len() == 1u64
+    assert !at_one[0u64].start_inf && at_one[0u64].start == last_t
+    assert at_one[0u64].end_inf && !at_one[0u64].is_dst
+
+    let with_handoff: Vec<PosixInterval> = posix_intervals_near(f_tie, 1i64, true, -100i64)
+    assert with_handoff.len() == 1u64
+    assert !with_handoff[0u64].start_inf && with_handoff[0u64].start == -100i64
+    assert with_handoff[0u64].end_inf && !with_handoff[0u64].is_dst
+
+    // Permanent-DST shape (skip_end omits the end event each year, leaving 6 active events).
+    let d_perm = PosixDst {
+        info: ZoneInfo { offset_secs: 3600i32, is_dst: true, abbrev: "DST" },
+        start: PosixRule { date: .Julian0(0u16), time_secs: shift },
+        end: PosixRule { date: .Julian1(365u16), time_secs: shift + 25i64 * 3600i64 },
+    }
+    let (perm_evs, perm_len) = posix_events_for_years(d_perm, 0i32, 1967i32, 1972i32)
+    assert perm_len == 6u64 && perm_evs[5u64].t == last_t && perm_evs[5u64].into_dst
+
+    let f_perm = PosixTz {
+        raw: "",
+        std_info: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "STD" },
+        dst: .Some(d_perm),
+    }
+    let perm_ivs: Vec<PosixInterval> = posix_intervals_near(f_perm, 10_000i64, false, 0i64)
+    assert perm_ivs.len() == 1u64
+    assert !perm_ivs[0u64].start_inf && perm_ivs[0u64].start == last_t
+    assert perm_ivs[0u64].end_inf && perm_ivs[0u64].is_dst
+
+    // Merging across all 6 tied events when max_off spans past evs[5].t > 0 must extend to +inf.
+    let big_off: i32 = 100_000_000i32
+    let d_wide = PosixDst {
+        info: ZoneInfo { offset_secs: big_off, is_dst: true, abbrev: "DST" },
+        start: PosixRule { date: .Julian0(0u16), time_secs: 0i64 },
+        end: PosixRule { date: .Julian0(0u16), time_secs: big_off.to_i64() },
+    }
+    let f_wide = PosixTz {
+        raw: "",
+        std_info: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "STD" },
+        dst: .Some(d_wide),
+    }
+    let wide_ivs: Vec<PosixInterval> = posix_intervals_near(f_wide, 0i64, false, 0i64)
+    assert wide_ivs.len() == 1u64
+    assert !wide_ivs[0u64].start_inf && wide_ivs[0u64].start == utc_secs(1967, 1u8, 1u8, 0, 0, 0)
+    assert wide_ivs[0u64].end_inf && !wide_ivs[0u64].is_dst
+}
+
+test "w24tm: resolve_local keeps interval 0 when lo saturates at i64 MIN" {
+    let chars: [u8] = "AAA\0BBB\0"
+    let b1 = build_v2plus('2', [std.i64.MIN], [1u8], [
+        TtSpec { utoff: 3600i32, is_dst: false, desig_idx: 0u8 },
+        TtSpec { utoff: 7200i32, is_dst: false, desig_idx: 4u8 },
+    ], chars, "")
+    let tz1 = TimeZone.parse(b1)?
+    assert tz1.resolve_local(std.i64.MIN + 1000i64) == .Unique(ZoneInfo { offset_secs: 3600i32, is_dst: false, abbrev: "AAA" })
+
+    let b2 = build_v2plus('2', [std.i64.MIN], [1u8], [
+        TtSpec { utoff: 7200i32, is_dst: false, desig_idx: 0u8 },
+        TtSpec { utoff: 0i32, is_dst: false, desig_idx: 4u8 },
+    ], chars, "")
+    let tz2 = TimeZone.parse(b2)?
+    let r2 = tz2.resolve_local(std.i64.MIN + 1000i64)
+    assert r2 == .Ambiguous {
+        earlier: ZoneInfo { offset_secs: 7200i32, is_dst: false, abbrev: "AAA" },
+        later: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "BBB" },
+    }
+}
+
+test "TZif v2 accepts extended transition hours (-167..=167) and Morocco permanent DST" {
+    let ma_std = ZoneInfo { offset_secs: 0, is_dst: false, abbrev: "+00" }
+    let ma_dst = ZoneInfo { offset_secs: 3600, is_dst: true, abbrev: "+01" }
+
+    // Ubuntu tzdata 2025b-2026b emits a TZif v2 footer for Africa/Casablanca and Africa/El_Aaiun.
+    let ma_footer_only = TimeZone.parse(build_footer_only('2', "<+00>0<+01>,0/0,J365/25"))?
+    assert ma_footer_only.version() == .Some(2)
+    assert ma_footer_only.footer() == .Some("<+00>0<+01>,0/0,J365/25")
+    for t in [
+        utc_secs(2025, 7, 1, 12, 0, 0),
+        utc_secs(2087, 12, 31, 23, 59, 59),
+        utc_secs(2088, 1, 1, 0, 0, 0),
+        utc_secs(2088, 2, 29, 12, 0, 0),
+        utc_secs(2088, 12, 31, 23, 59, 59),
+        utc_secs(2090, 7, 1, 12, 0, 0),
+    ] {
+        assert ma_footer_only.offset_at(t) == ma_dst
+        assert_offset_matches_resolve(ma_footer_only, t)
+    }
+    assert ma_footer_only.resolve_local(utc_secs(2088, 1, 1, 0, 30, 0)) == .Unique(ma_dst.clone())
+
+    // Explicit 2087 transitions stay intact, and final-transition mismatch is still rejected.
+    let chars: [u8; 8] = ['+', '0', '1', 0, '+', '0', '0', 0]
+    let types = [
+        TtSpec { utoff: 3600, is_dst: true, desig_idx: 0 },
+        TtSpec { utoff: 0, is_dst: false, desig_idx: 4 },
+    ]
+    let t_dip = utc_secs(2087, 3, 30, 2, 0, 0)
+    let t_end = utc_secs(2087, 5, 11, 2, 0, 0)
+    let ma = TimeZone.parse(build_v2plus(
+        '2',
+        [t_dip, t_end],
+        [1, 0],
+        types,
+        chars,
+        "<+00>0<+01>,0/0,J365/25",
+    ))?
+    assert ma.version() == .Some(2)
+    assert ma.transition_count() == 2
+    assert ma.offset_at(t_dip - 1) == ma_dst
+    assert ma.offset_at(t_dip) == ma_std
+    assert ma.offset_at(t_end - 1) == ma_std
+    assert ma.offset_at(t_end) == ma_dst
+    assert ma.offset_at(utc_secs(2090, 7, 1, 0, 0, 0)) == ma_dst
+    assert expect_err(build_v2plus('2', [t_dip], [1], types, chars, "<+00>0<+01>,0/0,J365/25"))
+        == .Some(.InvalidFooter)
+
+    let std0 = ZoneInfo { offset_secs: 0, is_dst: false, abbrev: "STD" }
+    let dst1 = ZoneInfo { offset_secs: 3600, is_dst: true, abbrev: "DST" }
+
+    // Negative transition hour (-2) and unsigned >24h (26) in v2.
+    let neg2 = TimeZone.parse(build_footer_only('2', "STD0DST-1,M3.5.0/-2,M10.5.0/0"))?
+    assert neg2.offset_at(utc_secs(2026, 3, 28, 21, 59, 59)) == std0
+    assert neg2.offset_at(utc_secs(2026, 3, 28, 22, 0, 0)) == dst1
+    assert neg2.offset_at(utc_secs(2026, 10, 24, 22, 59, 59)) == dst1
+    assert neg2.offset_at(utc_secs(2026, 10, 24, 23, 0, 0)) == std0
+    assert neg2.resolve_local(utc_secs(2026, 3, 28, 22, 30, 0))
+        == .Gap { before: std0.clone(), after: dst1.clone(), gap_secs: 3600 }
+
+    let over24 = TimeZone.parse(build_footer_only('2', "STD0DST-1,M3.4.4/26,M10.5.0"))?
+    assert over24.offset_at(utc_secs(2026, 3, 27, 1, 59, 59)) == std0
+    assert over24.offset_at(utc_secs(2026, 3, 27, 2, 0, 0)) == dst1
+
+    // Non-permanent DST: explicit '+' in M3.5.0/+2; J365/25 in +01 rolls over to 2026-01-01 00:00Z.
+    let end25 = TimeZone.parse(build_footer_only('2', "STD0DST-1,M3.5.0/+2,J365/25"))?
+    assert end25.offset_at(utc_secs(2025, 12, 31, 23, 59, 59)) == dst1
+    assert end25.offset_at(utc_secs(2026, 1, 1, 0, 0, 0)) == std0
+
+    // Extreme -167 and +167 hours (including backward/forward year-boundary spillover) in v2.
+    let ext = TimeZone.parse(build_footer_only('2', "STD0DST-1,J1/-167,J10/+167"))?
+    assert ext.offset_at(utc_secs(2025, 12, 25, 0, 59, 59)) == std0
+    assert ext.offset_at(utc_secs(2025, 12, 25, 1, 0, 0)) == dst1
+    assert ext.offset_at(utc_secs(2026, 1, 16, 21, 59, 59)) == dst1
+    assert ext.offset_at(utc_secs(2026, 1, 16, 22, 0, 0)) == std0
+    assert_offset_matches_resolve(ext, utc_secs(2025, 12, 25, 1, 0, 0))
+    assert_offset_matches_resolve(ext, utc_secs(2026, 1, 16, 22, 0, 0))
+
+    let ext_hms = TimeZone.parse(build_footer_only('2', "STD0DST-1,J10/-167:59:59,J20/+167:59:59"))?
+    assert ext_hms.offset_at(utc_secs(2026, 1, 3, 0, 0, 0)) == std0
+    assert ext_hms.offset_at(utc_secs(2026, 1, 3, 0, 0, 1)) == dst1
+    assert ext_hms.offset_at(utc_secs(2026, 1, 26, 22, 59, 58)) == dst1
+    assert ext_hms.offset_at(utc_secs(2026, 1, 26, 22, 59, 59)) == std0
+
+    let fwd = TimeZone.parse(build_footer_only('2', "STD0DST-1,J365/+167,J10/0"))?
+    assert fwd.offset_at(utc_secs(2026, 1, 6, 22, 59, 59)) == std0
+    assert fwd.offset_at(utc_secs(2026, 1, 6, 23, 0, 0)) == dst1
+    assert fwd.offset_at(utc_secs(2026, 1, 9, 22, 59, 59)) == dst1
+    assert fwd.offset_at(utc_secs(2026, 1, 9, 23, 0, 0)) == std0
+}

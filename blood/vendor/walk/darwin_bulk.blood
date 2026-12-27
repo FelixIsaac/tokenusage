@@ -1,0 +1,427 @@
+/// Darwin's one-trip directory listing: `getattrlistbulk(2)` hands back each entry's name,
+/// object type, mode, size, link count, file id and modification time straight out of the kernel's
+/// directory buffer, so a directory costs one syscall instead of one `getdirentries64` plus one
+/// `fstatat` per entry. `apps/bdu` scans whole trees with it and `apps/bfd` finds with it; both
+/// read the same record decoder below, so Apple's record layout is stated once.
+///
+/// Everything except the single `shareable extern service` is plain byte arithmetic over the
+/// kernel's buffer, which is what `bulk_tests.blood` feeds synthetic records to on every host.
+namespace walk
+
+/// `ATTR_BIT_MAP_COUNT`: the attribute-set struct's bitmap count for every Darwin request.
+priv const DARWIN_ATTR_BIT_MAP_COUNT: u16 = 5u16
+
+/// `FSOPT_NOFOLLOW`: describe the entry itself, never the target of a symlink.
+priv const DARWIN_FSOPT_NOFOLLOW: u64 = 0x0000_0001u64
+/// `FSOPT_RETURN_REALDEV`: `st_dev` of the underlying file system across firmlinks.
+priv const DARWIN_FSOPT_RETURN_REALDEV: u64 = 0x0000_0200u64
+/// The options every bulk scan here opens with: an entry is never silently followed.
+priv const DARWIN_BULK_OPTS: u64 = DARWIN_FSOPT_NOFOLLOW | DARWIN_FSOPT_RETURN_REALDEV
+
+/// `ENOTSUP`: the volume cannot answer a bulk request (some FUSE and network mounts).
+priv const DARWIN_ENOTSUP: i32 = 45
+
+pub const DARWIN_ATTR_CMN_NAME: u32 = 0x0000_0001u32
+priv const DARWIN_ATTR_CMN_DEVID: u32 = 0x0000_0002u32
+pub const DARWIN_ATTR_CMN_OBJTYPE: u32 = 0x0000_0008u32
+pub const DARWIN_ATTR_CMN_MODTIME: u32 = 0x0000_0400u32
+/// `ATTR_CMN_ACCESSMASK`: the entry's `st_mode` as a `u32`. APFS includes the `S_IFMT` nibble;
+/// a network or FUSE volume may answer only the permission bits, so `darwin_mode_with_ifmt` puts
+/// the kind back from `objtype`.
+pub const DARWIN_ATTR_CMN_ACCESSMASK: u32 = 0x0002_0000u32
+priv const DARWIN_ATTR_CMN_FLAGS: u32 = 0x0004_0000u32
+pub const DARWIN_ATTR_CMN_FILEID: u32 = 0x0200_0000u32
+/// `ATTR_CMN_ERROR`: the per-entry errno, returned right after the record header. When it is
+/// set the volume could not describe the entry and only `NAME` follows it.
+priv const DARWIN_ATTR_CMN_ERROR: u32 = 0x2000_0000u32
+priv const DARWIN_ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000u32
+priv const DARWIN_ATTR_DIR_MOUNTSTATUS: u32 = 0x0000_0004u32
+priv const DARWIN_ATTR_DIR_ALLOCSIZE: u32 = 0x0000_0008u32
+pub const DARWIN_ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001u32
+pub const DARWIN_ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004u32
+pub const DARWIN_ATTR_FILE_DATALENGTH: u32 = 0x0000_0200u32
+
+/// Every `ATTR_FILE_*` bit a bulk record must carry for a regular file to be fully described
+/// (its `st_size`, allocated size and link count), so a caller can tell an incomplete record from
+/// a complete one and fall back to `fstatat` for the entry it could not trust.
+pub const DARWIN_FILE_ATTRS_REQUIRED: u32 = DARWIN_ATTR_FILE_LINKCOUNT | DARWIN_ATTR_FILE_ALLOCSIZE | DARWIN_ATTR_FILE_DATALENGTH
+
+/// The `attrlist` a bulk request hands `getattrlistbulk(2)`: which attribute classes to return.
+@derive(Copy)
+@repr(C)
+priv struct DarwinAttrList {
+    priv bitmapcount: u16,
+    priv reserved: u16,
+    priv commonattr: u32,
+    priv volattr: u32,
+    priv dirattr: u32,
+    priv fileattr: u32,
+    priv forkattr: u32,
+}
+
+/// `getattrlistbulk(2)` itself. One syscall per directory; thread-safe, so whole-tree scanners
+/// may reach it from `fork`/worker threads.
+pub shareable extern service DarwinBulkSys {
+    @target(os: "macos")
+    priv fn getattrlistbulk(
+        dirfd: i32, mut attr_list: DarwinAttrList, mut buf: [u8], options: u64,
+    ) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+}
+
+/// What one bulk pass must return beyond every entry's identity: the size and link count always
+/// come back, because a directory scan is the only place they are free, and `Metadata` adds the
+/// mtime and `st_mode` a filter on them needs.
+@derive(Copy)
+pub enum BulkWant {
+    Identity,
+    Metadata,
+}
+
+/// The attributes `want` asks for: identity and kind always, mtime and mode when a filter reads
+/// them.
+priv fn bulk_attr_list(want: BulkWant) -> DarwinAttrList {
+    let cmn: u32 = DARWIN_ATTR_CMN_RETURNED_ATTRS
+        | DARWIN_ATTR_CMN_NAME
+        | DARWIN_ATTR_CMN_DEVID
+        | DARWIN_ATTR_CMN_OBJTYPE
+        | (if want is BulkWant.Metadata { DARWIN_ATTR_CMN_MODTIME } else { 0u32 })
+        | (if want is BulkWant.Metadata { DARWIN_ATTR_CMN_ACCESSMASK } else { 0u32 })
+        | DARWIN_ATTR_CMN_FLAGS
+        | DARWIN_ATTR_CMN_FILEID
+        | DARWIN_ATTR_CMN_ERROR
+    DarwinAttrList {
+        bitmapcount: DARWIN_ATTR_BIT_MAP_COUNT,
+        reserved: 0u16,
+        commonattr: cmn,
+        volattr: 0u32,
+        dirattr: DARWIN_ATTR_DIR_MOUNTSTATUS | DARWIN_ATTR_DIR_ALLOCSIZE,
+        fileattr: DARWIN_FILE_ATTRS_REQUIRED,
+        forkattr: 0u32,
+    }
+}
+
+/// A Darwin `objtype` as the kind every walker names: `VREG`, `VDIR`, `VLNK`, anything else
+/// (`VSOCK`, `VBLK`, `VCHR`, `VFIFO`) is `Other`.
+pub fn darwin_objtype_kind(objtype: u32) -> std.sys.FileKind {
+    if objtype == 1u32 { std.sys.FileKind.File }
+    else if objtype == 2u32 { std.sys.FileKind.Dir }
+    else if objtype == 5u32 { std.sys.FileKind.Symlink }
+    else { std.sys.FileKind.Other }
+}
+
+/// The `S_IFMT` bits a Darwin `objtype` names, straight from `<sys/vnode.h>`'s
+/// `enum vtype`: `VNON=0`, `VREG=1`, `VDIR=2`, `VBLK=3`, `VCHR=4`, `VLNK=5`, `VSOCK=6`,
+/// `VFIFO=7` onto `S_IFREG`, `S_IFDIR`, `S_IFBLK`, `S_IFCHR`, `S_IFLNK`, `S_IFSOCK`,
+/// `S_IFIFO`. A volume that answered `ATTR_CMN_ACCESSMASK` without a file-type nibble
+/// still names block devices, character devices, sockets and pipes for `-t b|c|s|p` once these
+/// are laid onto the mode.
+priv fn darwin_objtype_ifmt(objtype: u32) -> u16 {
+    if objtype == 1u32 { 0x8000u16 }
+    else if objtype == 2u32 { 0x4000u16 }
+    else if objtype == 3u32 { 0x6000u16 }
+    else if objtype == 4u32 { 0x2000u16 }
+    else if objtype == 5u32 { 0xA000u16 }
+    else if objtype == 6u32 { 0xC000u16 }
+    else if objtype == 7u32 { 0x1000u16 }
+    else { 0u16 }
+}
+
+/// `mode` with the `S_IFMT` bits `objtype` names laid on, keeping only the permission bits the
+/// volume stated: an upper nibble that disagrees with the kernel's `objtype` (or holds bits that
+/// are no file type at all) is corrected, never trusted. An `objtype` naming no kind (`VNON`,
+/// or a value outside `enum vtype`) leaves the mode exactly as the volume stated it.
+priv fn darwin_mode_with_ifmt(mode: u16, objtype: u32) -> u16 {
+    let ifmt: u16 = darwin_objtype_ifmt(objtype)
+    if ifmt != 0u16 { (mode & 0x0FFFu16) | ifmt } else { mode }
+}
+
+/// A mode's `S_IFMT` nibble as the same kind: the non-darwin fallback when a volume returns no
+/// `objtype`, and how a bulk listing names sockets and pipes.
+priv fn darwin_mode_kind(mode: u16) -> std.sys.FileKind {
+    let ft: u16 = mode & 0xF000u16
+    if ft == 0x8000u16 { std.sys.FileKind.File }
+    else if ft == 0x4000u16 { std.sys.FileKind.Dir }
+    else if ft == 0xA000u16 { std.sys.FileKind.Symlink }
+    else { std.sys.FileKind.Other }
+}
+
+/// `CACHEDIR.TAG`'s 12-byte signature, as the directory listing sees it.
+priv fn is_cachedir_tag_bytes(raw: [u8]) -> bool {
+    if raw.len != 12u64 { return false }
+    for i in 0..12u64 { if raw[i] != ("CACHEDIR.TAG").byte(i) { return false } }
+    true
+}
+
+/// One `getattrlistbulk(2)` call into `buf`; the record count, or the errno. `EINTR` is retried
+/// here so a signal never turns into a half-read directory. Zero means the directory is done.
+pub fn bulk_read_dir_chunk(
+    dir: std.os.DirFd, want: BulkWant, mut buf: std.bytes.Bytes, chunk_bytes: u64,
+) -> i32 needs { std.os.Libc, DarwinBulkSys } fails { std.os.Errno } {
+    if buf.len() < chunk_bytes { buf = std.bytes.Bytes.zeroed(chunk_bytes) }
+    let raw_fd: i32 = dir.borrow().raw_fd()
+    let al: DarwinAttrList = bulk_attr_list(want)
+    loop {
+        let attempt: Result<i32, i32> = try {
+            let n: i32 = if std.os.target_os() == 1u8 {
+                let slice: [u8] = buf.slice_mut(0u64, chunk_bytes)
+                DarwinBulkSys.getattrlistbulk(raw_fd, mut al, mut slice, DARWIN_BULK_OPTS)?
+            } else {
+                fail std.os.Errno { code: std.os.ENOSYS }
+            }
+            .Ok(n)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match attempt {
+            .Ok(n) => return n,
+            .Err(code) => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
+        }
+    }
+}
+
+/// The first chunk's outcome: a count, or `Unsupported` when this volume cannot answer a bulk
+/// request and the caller should fall back to the `getdirentries64` cursor.
+@derive(Copy)
+pub enum BulkFirst {
+    Unsupported,
+    Count(i32),
+}
+
+/// The first bulk read of a directory, with "this volume cannot do bulk" folded into the result so
+/// a caller keeps one fallback path.
+pub fn bulk_try_first_chunk(
+    dir: std.os.DirFd, want: BulkWant, mut buf: std.bytes.Bytes, chunk_bytes: u64,
+) -> BulkFirst needs { std.os.Libc, DarwinBulkSys } fails { std.os.Errno } {
+    try {
+        BulkFirst.Count(bulk_read_dir_chunk(dir, want, mut buf, chunk_bytes)?)
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOSYS || code == std.os.EINVAL || code == DARWIN_ENOTSUP {
+                BulkFirst.Unsupported
+            } else {
+                fail std.os.Errno { code }
+            }
+        },
+    }
+}
+
+/// A bulk record's `attrreference_t` name, decoded to `(offset, length)` inside the record: the
+/// kernel packs names at the record's tail, so every name is a relative offset, not a pointer.
+priv fn bulk_decode_name(raw: [u8], rec_at: u64, rec_end: u64, q: u64) -> (u64, u64) fails { std.os.Errno } {
+    if q + 8u64 > rec_end { fail std.os.Errno { code: std.os.EINVAL } }
+    let off_i32: i32 = std.bytes.load_u32_le(raw, q).to_i32()
+    let attr_len: u64 = std.bytes.load_u32_le(raw, q + 4u64).to_u64()
+    if off_i32 < 0 || attr_len == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+    let off_u64: u64 = off_i32.to_u64()
+    if off_u64 > rec_end - q { fail std.os.Errno { code: std.os.EINVAL } }
+    let noff: u64 = q + off_u64
+    if noff < rec_at || attr_len > rec_end - noff { fail std.os.Errno { code: std.os.EINVAL } }
+    let nul_at: u64 = std.bytes.find_byte(raw, noff, noff + attr_len, 0u8)
+    if nul_at >= noff + attr_len || nul_at == noff { fail std.os.Errno { code: std.os.EINVAL } }
+    (noff, nul_at - noff)
+}
+
+/// Whether one chunk's records name `CACHEDIR.TAG`, so `--exclude-caches` can decide before a
+/// second read: `bdu` only ever needs the flag, not which entry carried it.
+priv fn bulk_chunk_has_cachedir_tag(buf: std.bytes.Bytes, count: i32) -> bool {
+    if count <= 0 { return false }
+    let raw: [u8] = buf.view_of()
+    let rec_at: u64 = 0u64
+    for _idx in 0..count.to_u64() {
+        if rec_at + 24u64 > raw.len { return false }
+        let rec_len: u64 = std.bytes.load_u32_le(raw, rec_at).to_u64()
+        if rec_len < 24u64 || rec_len > raw.len - rec_at { return false }
+        let rec_end: u64 = rec_at + rec_len
+        let ret_cmn: u32 = std.bytes.load_u32_le(raw, rec_at + 4u64)
+        let q: u64 = rec_at + 24u64
+        if (ret_cmn & DARWIN_ATTR_CMN_ERROR) != 0u32 {
+            if q + 4u64 > rec_end { return false }
+            q += 4u64
+        }
+        if (ret_cmn & DARWIN_ATTR_CMN_NAME) != 0u32 {
+            let name_res: Option<(u64, u64)> = try { .Some(bulk_decode_name(raw, rec_at, rec_end, q)?) } catch { std.os.Errno { .. } => .None }
+            if name_res is .Some(pair) {
+                if pair.1 == 12u64 && is_cachedir_tag_bytes(raw[pair.0..(pair.0 + 12u64)]) { return true }
+            }
+        }
+        rec_at = rec_end
+    }
+    false
+}
+
+/// What one bulk record's attributes already say about an entry, so a caller that filters on size,
+/// mtime or mode never stats it again. `present` is false wherever the volume left an attribute
+/// out, and every non-Darwin listing leaves it false.
+@derive(Copy)
+pub struct BulkMeta {
+    pub present: bool = false,
+    /// `st_size`: the file's data length, or a symlink's target-path length.
+    pub size: u64 = 0u64,
+    /// Allocated bytes (`st_blocks * 512`), `0` when the volume returned no allocation size.
+    pub disk: u64 = 0u64,
+    pub mtime_ns: i64 = 0i64,
+    pub mode: u16 = 0u16,
+}
+
+pub fn BulkMeta.none() -> BulkMeta { BulkMeta {} }
+
+/// A record's `seconds + nanoseconds` as nanosecond precision, clamped exactly as
+/// `std.sys.stat_meta` clamps `st_mtime`, so a bulk mtime and a stat mtime compare equal.
+priv fn bulk_mtime_ns(sec: i64, nsec: i64) -> i64 {
+    let base: i64 = try {
+        sec.checked_mul(1_000_000_000i64)?
+    } catch {
+        std.Overflow { .. } => return if sec > 0i64 { std.i64.MAX } else { std.i64.MIN },
+    }
+    try {
+        base.checked_add(nsec)?
+    } catch {
+        std.Overflow { .. } => if nsec > 0i64 { std.i64.MAX } else { std.i64.MIN },
+    }
+}
+
+/// One decoded record of a bulk chunk.
+@derive(Copy)
+pub enum BulkRec {
+    /// `.` or `..`: the listing never yields them.
+    DotSkip { rec_end: u64 },
+    /// A record this decoder cannot trust (a missing name, a truncated attribute). The record's
+    /// own length still bounds it, so a chunk with one bad record keeps every other entry.
+    Malformed { rec_end: u64 },
+    /// The record runs past the buffer: the chunk itself is not a whole set of records.
+    Truncated,
+    Entry {
+        rec_end: u64,
+        noff: u64,
+        raw_len: u64,
+        entry_err: i32,
+        /// The record's own returned-attribute bitmaps, so a caller can tell a record that
+        /// omitted `ATTR_CMN_MODTIME` or `ATTR_FILE_DATALENGTH` from one the volume completed.
+        ret_cmn: u32,
+        has_objtype: bool,
+        objtype: u32,
+        has_fileid: bool,
+        ret_file: u32,
+        dev: u64,
+        ino: u64,
+        nlink: u32,
+        mtime_sec: i64,
+        mtime_ns: i64,
+        st_fl: u32,
+        mnt_status: u32,
+        dsize: u64,
+        asize: u64,
+        mode: u16,
+        has_mode: bool,
+    },
+}
+
+/// Decodes one record starting at `rec_at`: Apple's header is `u32 length` plus five `u32`
+/// returned-attribute bitmaps, then `ATTR_CMN_ERROR` when asked for, then every returned attribute
+/// in ascending bit order, names last as offsets into the record.
+pub fn bulk_decode_rec(raw: [u8], rec_at: u64, cur_dev: u64) -> BulkRec {
+    if rec_at + 24u64 > raw.len { return BulkRec.Truncated }
+    let rec_len: u64 = std.bytes.load_u32_le(raw, rec_at).to_u64()
+    if rec_len < 24u64 || rec_len > raw.len - rec_at { return BulkRec.Truncated }
+    let r_end: u64 = rec_at + rec_len
+    let ret_cmn: u32 = std.bytes.load_u32_le(raw, rec_at + 4u64)
+    let ret_dir: u32 = std.bytes.load_u32_le(raw, rec_at + 12u64)
+    let ret_file: u32 = std.bytes.load_u32_le(raw, rec_at + 16u64)
+    let q: u64 = rec_at + 24u64
+    let e_err: i32 = 0
+    if (ret_cmn & DARWIN_ATTR_CMN_ERROR) != 0u32 {
+        if q + 4u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        e_err = std.bytes.load_u32_le(raw, q).to_i32()
+        q += 4u64
+    }
+    if (ret_cmn & DARWIN_ATTR_CMN_NAME) == 0u32 { return BulkRec.Malformed { rec_end: r_end } }
+    let (n_off, r_len) = try { bulk_decode_name(raw, rec_at, r_end, q)? } catch {
+        std.os.Errno { .. } => return BulkRec.Malformed { rec_end: r_end },
+    }
+    q += 8u64
+    if raw[n_off] == '.' && (r_len == 1u64 || (r_len == 2u64 && raw[n_off + 1u64] == '.')) {
+        return BulkRec.DotSkip { rec_end: r_end }
+    }
+    let e_dev: u64 = cur_dev
+    if (ret_cmn & DARWIN_ATTR_CMN_DEVID) != 0u32 {
+        if q + 4u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        e_dev = std.bytes.load_u32_le(raw, q).to_u64()
+        q += 4u64
+    }
+    let has_ot: bool = (ret_cmn & DARWIN_ATTR_CMN_OBJTYPE) != 0u32
+    let ot: u32 = 0u32
+    if has_ot {
+        if q + 4u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        ot = std.bytes.load_u32_le(raw, q)
+        q += 4u64
+    }
+    let e_mtime_sec: i64 = 0i64
+    let e_mtime_ns: i64 = 0i64
+    if (ret_cmn & DARWIN_ATTR_CMN_MODTIME) != 0u32 {
+        if q + 16u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        let sec: i64 = std.bytes.load_u64_le(raw, q).to_i64()
+        let nsec: i64 = std.bytes.load_u64_le(raw, q + 8u64).to_i64()
+        e_mtime_sec = sec
+        e_mtime_ns = bulk_mtime_ns(sec, nsec)
+        q += 16u64
+    }
+    let has_mode: bool = (ret_cmn & DARWIN_ATTR_CMN_ACCESSMASK) != 0u32
+    let e_mode: u16 = 0u16
+    if has_mode {
+        if q + 4u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        e_mode = std.bytes.load_u32_le(raw, q).to_u16()
+        q += 4u64
+    }
+    let e_fl: u32 = 0u32
+    if (ret_cmn & DARWIN_ATTR_CMN_FLAGS) != 0u32 {
+        if q + 4u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        e_fl = std.bytes.load_u32_le(raw, q)
+        q += 4u64
+    }
+    let has_fid: bool = (ret_cmn & DARWIN_ATTR_CMN_FILEID) != 0u32
+    let e_ino: u64 = 0u64
+    if has_fid {
+        if q + 8u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        e_ino = std.bytes.load_u64_le(raw, q)
+        q += 8u64
+    }
+    let mnt_st: u32 = 0u32
+    if (ret_dir & DARWIN_ATTR_DIR_MOUNTSTATUS) != 0u32 {
+        if q + 4u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        mnt_st = std.bytes.load_u32_le(raw, q)
+        q += 4u64
+    }
+    let e_dsize: u64 = 0u64
+    if (ret_dir & DARWIN_ATTR_DIR_ALLOCSIZE) != 0u32 {
+        if q + 8u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        let da: i64 = std.bytes.load_u64_le(raw, q).to_i64()
+        if da > 0i64 { e_dsize = da.to_u64() }
+        q += 8u64
+    }
+    let e_nlink: u32 = 1u32
+    if (ret_file & DARWIN_ATTR_FILE_LINKCOUNT) != 0u32 {
+        if q + 4u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        e_nlink = std.bytes.load_u32_le(raw, q)
+        if e_nlink == 0u32 { e_nlink = 1u32 }
+        q += 4u64
+    }
+    if (ret_file & DARWIN_ATTR_FILE_ALLOCSIZE) != 0u32 {
+        if q + 8u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        let fa: i64 = std.bytes.load_u64_le(raw, q).to_i64()
+        if fa > 0i64 { e_dsize = fa.to_u64() }
+        q += 8u64
+    }
+    let e_asize: u64 = 0u64
+    if (ret_file & DARWIN_ATTR_FILE_DATALENGTH) != 0u32 {
+        if q + 8u64 > r_end { return BulkRec.Malformed { rec_end: r_end } }
+        let fd_len: i64 = std.bytes.load_u64_le(raw, q).to_i64()
+        if fd_len > 0i64 { e_asize = fd_len.to_u64() }
+    }
+    BulkRec.Entry {
+        rec_end: r_end, noff: n_off, raw_len: r_len, entry_err: e_err, ret_cmn,
+        has_objtype: has_ot, objtype: ot, has_fileid: has_fid, ret_file,
+        dev: e_dev, ino: e_ino, nlink: e_nlink, mtime_sec: e_mtime_sec, mtime_ns: e_mtime_ns,
+        st_fl: e_fl, mnt_status: mnt_st, dsize: e_dsize, asize: e_asize,
+        mode: e_mode, has_mode,
+    }
+}

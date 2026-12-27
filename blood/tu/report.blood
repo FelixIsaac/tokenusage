@@ -1,0 +1,250 @@
+/// Adds up requests by period and model.
+///
+/// The same request can sit in several logs (resumed and forked sessions copy it), so requests are
+/// first dealt into shards by hash. Each shard is then deduplicated, priced and added up by one
+/// worker without locks.
+namespace tu
+
+@derive(Copy)
+struct Sum { inp: u64, cw: u64, cr: u64, out: u64, rs: u64, cost: f64 }
+
+fn Sum.zero() -> Sum { Sum { inp: 0u64, cw: 0u64, cr: 0u64, out: 0u64, rs: 0u64, cost: 0.0f64 } }
+fn Sum.total(s: Sum) -> u64 { s.inp + s.cw + s.cr + s.out }
+fn Sum.prompt(s: Sum) -> u64 { s.inp + s.cw + s.cr }
+fn Sum.add(mut s: Sum, o: Sum) {
+    s.inp = s.inp + o.inp
+    s.cw = s.cw + o.cw
+    s.cr = s.cr + o.cr
+    s.out = s.out + o.out
+    s.rs = s.rs + o.rs
+    s.cost = s.cost + o.cost
+}
+
+@derive(Copy, Eq)
+enum Period { Daily, Weekly, Monthly }
+
+/// Days since 1970, both ends included.
+@derive(Copy)
+struct Range { from: i64, to: i64 }
+
+struct Row { key: i64, total: Sum, models: Vec<(str, Sum)> }
+
+priv struct Deal { shards: Vec<Vec<Ev>>, names: Names }
+
+priv fn Deal.take(mut deal: Deal, d: [u8], at: u64, mut local: Names, mut to: Vec<u16>) {
+    let i: u64 = entry_names(d, at, mut local)
+    to.clear()
+    for k: u64 in 0..local.list.len() { to.push(deal.names.id(local.list[k])) }
+    let mask: u64 = deal.shards.len() - 1u64
+    for k: u64 in 0..entry_count(d, at) {
+        let ev: Ev = load_event(d, i + k * EV_BYTES)
+        ev.model = to[ev.model.to_u64()]
+        deal.shards[(ev.hash >> 7u64) & mask].push(ev)
+    }
+}
+
+priv const NONE: u32 = 0xffff_ffffu32
+
+/// Merges repeats of a request in place, keeping the earliest time.
+priv fn dedupe(mut evs: Vec<Ev>) {
+    let cap: u64 = 16u64
+    while cap < evs.len() * 2u64 { cap = cap * 2u64 }
+    let slots: Vec<u32> = Vec.filled<u32>(cap, NONE)
+    let kept: u64 = 0u64
+    for i: u64 in 0..evs.len() {
+        let ev: Ev = evs[i]
+        let same: u64 = BAD
+        if (ev.flags & HAS_HASH) != 0u8 {
+            let s: u64 = (ev.hash >> 20u64) & (cap - 1u64)
+            while slots[s] != NONE {
+                if evs[slots[s].to_u64()].hash == ev.hash { same = slots[s].to_u64(); break }
+                s = (s + 1u64) & (cap - 1u64)
+            }
+            if same == BAD { slots[s] = kept.to_u32() }
+        }
+        if same != BAD {
+            let held: Ev = evs[same]
+            let m: Ev = held.merge(ev)
+            if ev.ts < m.ts { m.ts = ev.ts }
+            evs[same] = m
+        } else {
+            evs[kept] = ev
+            kept = kept + 1u64
+        }
+    }
+    evs.truncate(kept)
+}
+
+/// The first day of the period that holds `day` (weeks start on `week_start`, Sunday is 0).
+fn Period.start(p: Period, day: i64, week_start: i64) -> i64 {
+    match p {
+        .Daily => day,
+        .Weekly => day - std.i64.rem_floor(day + 4i64 - week_start, 7i64),
+        .Monthly => {
+            let d: std.time.Date = std.time.civil_from_days(day)
+            day - d.day.to_i64() + 1i64
+        },
+    }
+}
+
+/// Reads every entry of `found` and adds it up. `zone` gives the local offset in seconds.
+fn add_up(
+    cache: Cache, found: Found, prices: Prices, period: Period, range: Range, week_start: i64, workers: u64,
+) -> Vec<Row> needs { std.tasks.Tasks, std.sys.Clock } {
+    let d: [u8] = cache.map.view_of()
+    let shards: u64 = 16u64
+    let nh: u64 = found.hits.len()
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let step: u64 = 64u64
+    let all: u64 = nh + found.fresh.len()
+    let deals: Vec<Deal> = std.tasks.run_workers<Deal>(workers, |_w: u64| -> Deal {
+        let deal: Deal = Deal { shards: Vec.from_fn<Vec<Ev>>(shards, |_i: u64| -> Vec<Ev> { [] }), names: Names { list: [] } }
+        let local: Names = Names { list: [] }
+        let to: Vec<u16> = []
+        loop {
+            let from: u64 = next.fetch_add(step, std.sync.Ordering.Relaxed)
+            if from >= all { break }
+            for i: u64 in from..std.num.min(from + step, all) {
+                if i < nh { deal.take(d, found.hits[i], mut local, mut to) }
+                else { deal.take(found.fresh[i - nh].view_of(), 0u64, mut local, mut to) }
+            }
+        }
+        deal
+    })
+    let _ = std.sync.Atomic.into_inner<u64>(move next)
+
+    // One numbering of the models for all workers.
+    let names: Names = Names { list: [] }
+    let maps: Vec<Vec<u16>> = []
+    for w: u64 in 0..deals.len() {
+        let m: Vec<u16> = []
+        for k: u64 in 0..deals[w].names.list.len() { m.push(names.id(deals[w].names.list[k])) }
+        maps.push(move m)
+    }
+    let nm: u64 = names.list.len()
+
+    let turn: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let sums: Vec<Map<u64, Sum>> = std.tasks.run_workers<Map<u64, Sum>>(std.num.min(workers, shards), |_w: u64| -> Map<u64, Sum> {
+        let out: Map<u64, Sum> = Map.new<u64, Sum>()
+        let rates: Vec<Option<view Rate>> = []
+        for k: u64 in 0..nm { rates.push(prices.find(names.list[k])) }
+        let evs: Vec<Ev> = []
+        // The offset changes at most a few times a year, so ask once per hour of log time.
+        let hour: i64 = -1i64
+        let shift: i64 = 0i64
+        loop {
+            let s: u64 = turn.fetch_add(1u64, std.sync.Ordering.Relaxed)
+            if s >= shards { break }
+            evs.clear()
+            for w: u64 in 0..deals.len() {
+                for k: u64 in 0..deals[w].shards[s].len() {
+                    let ev: Ev = deals[w].shards[s][k]
+                    ev.model = maps[w][ev.model.to_u64()]
+                    evs.push(ev)
+                }
+            }
+            dedupe(mut evs)
+            for k: u64 in 0..evs.len() {
+                let ev: Ev = evs[k]
+                let h: i64 = std.i64.div_floor(ev.ts, 3_600_000i64)
+                if h != hour {
+                    hour = h
+                    shift = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: ev.ts * 1_000_000i64 })? } catch { std.sys.IoError { .. } => 0i64 }
+                }
+                let day: i64 = std.i64.div_floor(ev.ts + shift * 1000i64, 86_400_000i64)
+                if day < range.from || day > range.to { continue }
+                let cost: f64 = if (ev.flags & HAS_COST) != 0u8 { ev.cost }
+                    else { match rates[ev.model.to_u64()] { .Some(r) => r.cost(ev), .None => 0.0f64 } }
+                let one: Sum = Sum {
+                    inp: ev.inp.to_u64(), cw: ev.cw.to_u64(), cr: ev.cr.to_u64(), out: ev.out.to_u64(), rs: ev.rs.to_u64(), cost,
+                }
+                let key: u64 = (day + 1_000_000i64).to_u64() * 65536u64 + ev.model.to_u64()
+                let sum: Sum = out.lookup(key) ?? Sum.zero()
+                sum.add(one)
+                out.insert(key, sum)
+            }
+        }
+        out
+    })
+    let _ = std.sync.Atomic.into_inner<u64>(move turn)
+
+    let whole: std.OrderedMap<u64, Sum> = std.OrderedMap.new<u64, Sum>()
+    for part in move sums {
+        for k: u64 in part.keys_view() {
+            let day: i64 = (k / 65536u64).to_i64() - 1_000_000i64
+            let key: u64 = (period.start(day, week_start) + 1_000_000i64).to_u64() * 65536u64 + (k % 65536u64)
+            let sum: Sum = whole.lookup(key) ?? Sum.zero()
+            sum.add(part.lookup(k) ?? Sum.zero())
+            whole.insert(key, sum)
+        }
+    }
+    let rows: Vec<Row> = []
+    for i: u64 in 0..whole.len() {
+        let k: u64 = whole.key_view_at(i)
+        let sum: Sum = whole.value_view_at(i)
+        let key: i64 = (k / 65536u64).to_i64() - 1_000_000i64
+        if rows.len() == 0u64 || rows[rows.len() - 1u64].key != key { rows.push(Row { key, total: Sum.zero(), models: [] }) }
+        let last: u64 = rows.len() - 1u64
+        rows[last].total.add(sum)
+        rows[last].models.push((names.list[k % 65536u64].clone(), sum))
+    }
+    for i: u64 in 0..rows.len() {
+        rows[i].models.sort_by(|a: (str, Sum), b: (str, Sum)| -> std.Ordering { a.0.cmp(b.0) })
+    }
+    rows
+}
+
+/// `2026-10-09` for a day or a week, `2026-10` for a month.
+fn Period.label(p: Period, key: i64) -> str {
+    let s: str = std.time.format_date(std.time.civil_from_days(key))
+    if p == Period.Monthly { s[0u64..7u64].to_owned() } else { s }
+}
+
+priv fn put_sum(mut w: std.json.Writer, s: Sum) {
+    w.begin_object()
+    w.key("input_tokens")
+    w.u64(s.inp)
+    w.key("cache_creation_input_tokens")
+    w.u64(s.cw)
+    w.key("cache_read_input_tokens")
+    w.u64(s.cr)
+    w.key("output_tokens")
+    w.u64(s.out)
+    w.key("reasoning_output_tokens")
+    w.u64(s.rs)
+    w.key("total_tokens")
+    w.u64(s.total())
+    w.key("cost_usd")
+    w.f64(s.cost)
+    w.end_object()
+}
+
+/// The report as JSON, with the same names as the Rust version.
+fn to_json(rows: Vec<Row>, period: Period) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    let all: Sum = Sum.zero()
+    w.begin_object()
+    w.key("daily")
+    w.begin_array()
+    for i: u64 in 0..rows.len() {
+        all.add(rows[i].total)
+        w.begin_object()
+        w.key("date")
+        w.str(period.label(rows[i].key))
+        w.key("totals")
+        put_sum(mut w, rows[i].total)
+        w.key("models")
+        w.begin_object()
+        for k: u64 in 0..rows[i].models.len() {
+            w.key(rows[i].models[k].0)
+            put_sum(mut w, rows[i].models[k].1)
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_array()
+    w.key("totals")
+    put_sum(mut w, all)
+    w.end_object()
+    w.finish()
+}

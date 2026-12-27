@@ -1,0 +1,338 @@
+/// The ignore stack a walk carries: one line of a global gitignore, `.git/info/exclude`,
+/// `.gitignore`, `.ignore` or `.rgignore` per rule, applied by `ripgrep` precedence tier
+/// (`Global` < `Exclude` < `Gitignore` < `Ignore` < `Rgignore`) with the last match winning
+/// within each tier. Rules with a literal final segment index into `exact`, rules whose final
+/// segment ends with a literal `.ext` index into `ext`, and all remaining rules stay in `general`.
+/// A 128-bit Bloom filter per map skips hash lookups for non-matching names/extensions, and a
+/// parallel `copy struct RuleMeta` table carries precomputed `(tier, index)` scores, flags, and
+/// specialized fast-match opcodes so hot queries avoid copying `Rule` strings (`__blood_rehome_t_`)
+/// while preserving exact precedence and `mark()`/`rewind()`.
+namespace walk
+
+/// Sentinel returned by `base_sub_parent` when a rule's base directory does not cover `parent_rel`.
+priv const NO_SUB: u64 = 18446744073709551615u64
+
+/// Maximum pattern byte length eligible for `u16`-indexed fast-path offsets.
+priv const MAX_FAST_PAT: u64 = 65535u64
+
+/// Mask for the 1-based monotonic rule sequence packed in the low 56 bits of `score`.
+priv const SCORE_SEQ_MASK: u64 = 0x00ff_ffff_ffff_ffffu64
+
+/// Packed `RuleMeta.flags` bit masks.
+priv const FLAG_NEGATED: u8 = 1u8
+priv const FLAG_DIR_ONLY: u8 = 2u8
+priv const FLAG_EFF_ANCHORED: u8 = 4u8
+priv const FLAG_IS_ANCESTOR: u8 = 8u8
+priv const FLAG_IS_GIT_TIER: u8 = 16u8
+priv const FLAG_HAS_FIRST_HINT: u8 = 32u8
+priv const FLAG_EMPTY_BASE: u8 = 64u8
+
+/// Specialized matcher opcodes stored in `RuleMeta.match_kind`.
+priv const MK_ALWAYS: u8 = 0u8
+priv const MK_LEAF_SUFFIX: u8 = 1u8
+priv const MK_LEAF_PREFIX: u8 = 2u8
+priv const MK_LEAF_AFFIX: u8 = 3u8
+priv const MK_LEAF_CONTAINS: u8 = 4u8
+priv const MK_LEAF_GLOB: u8 = 5u8
+priv const MK_PATH_LIT: u8 = 6u8
+priv const MK_PATH_PREFIX: u8 = 7u8
+priv const MK_GLOB: u8 = 8u8
+priv const MK_PATH_CONTAINS: u8 = 9u8
+
+/// Precedence tier for an ignore source: higher tiers override lower tiers even from parent
+/// directories, matching `ripgrep 15.2.0`, with fd's `.fdignore` above every shared source.
+@derive(Copy)
+pub enum Tier {
+    Global,
+    Exclude,
+    Gitignore,
+    Ignore,
+    Rgignore,
+    FdIgnore,
+}
+
+priv fn tier_rank(t: Tier) -> u8 {
+    match t {
+        Tier.Global => 0u8,
+        Tier.Exclude => 1u8,
+        Tier.Gitignore => 2u8,
+        Tier.Ignore => 3u8,
+        Tier.Rgignore => 4u8,
+        Tier.FdIgnore => 5u8,
+    }
+}
+
+/// Whether a rule's base directory lies inside the walked root or strictly above it.
+@derive(Copy)
+pub enum BaseKind { UnderRoot, Ancestor }
+
+/// Rule index bucket: literal final segment (`Exact`), literal trailing `.ext` (`Ext`), or `General`.
+@derive(Copy)
+priv enum Bucket { General, Exact, Ext }
+
+/// One line of an ignore file: the directory it came from, the glob, its precedence tier, and
+/// what it says about a match.
+priv struct Rule {
+    priv base: u64,
+    priv pattern: str,
+    priv negated: bool,
+    priv dir_only: bool,
+    priv anchored: bool,
+    priv tier: u8 = 2u8,
+}
+
+/// Copy-only parallel metadata for `Ignore.rules[i]`: avoids copying `Rule.pattern` (`str`) in
+/// hot rule loops and holds precomputed `(tier, index)` scores and fast-matcher offsets.
+@derive(Copy)
+priv struct RuleMeta {
+    priv score: u64,
+    priv base: u64,
+    priv flags: u8,
+    priv match_kind: u8,
+    priv hint: u8,
+    priv bucket: Bucket,
+    priv key_off: u16,
+    priv key_len: u16,
+    priv p_off: u16,
+    priv p_len: u16,
+    priv s_off: u16,
+    priv s_len: u16,
+}
+
+/// Saved Bloom filter and max-score/tier watermarks taken before each added base for O(1) `rewind`.
+@derive(Copy)
+priv struct FilterSnap { priv at_rule: u64, priv exact_b0: u64, priv exact_b1: u64, priv ext_b0: u64, priv ext_b1: u64, priv max_ext_score: u64, priv max_gen_score: u64, priv max_tier: u8 }
+
+/// Contiguous hint-byte index for SIMD scanning of single-byte-prefiltered general rules.
+priv struct HintBucket { priv hints: Vec<u8>, priv idxs: Vec<u32> }
+
+/// Contiguous 32-bit byte-mask index for SIMD scanning of `contains` general rules.
+priv struct MaskBucket { priv masks: Vec<u32>, priv idxs: Vec<u32> }
+
+priv fn trunc_rule_idxs(mut idxs: Vec<u32>, at_rule: u64) -> u64 {
+    let n: u64 = idxs.len()
+    while n > 0u64 && idxs[n - 1u64].to_u64() >= at_rule { n -= 1u64 }
+    idxs.truncate(n); n
+}
+
+/// Classification output produced once per inserted rule.
+@derive(Copy)
+priv struct RulePlan {
+    priv bucket: Bucket,
+    priv match_kind: u8,
+    priv eff_anchored: bool,
+    priv has_first_hint: bool,
+    priv hint: u8,
+    priv key_off: u16,
+    priv key_len: u16,
+    priv p_off: u16,
+    priv p_len: u16,
+    priv s_off: u16,
+    priv s_len: u16,
+}
+
+/// A stack of ignore files: the directories that contributed rules (as raw OS path bytes so
+/// rules inside non-UTF-8 directories stay scoped losslessly), and the rules in load order.
+/// Raw byte-slice ignore rule for non-UTF-8 (e.g. Latin-1) lines in ignore files.
+priv struct RawRule {
+    priv base: u64,
+    priv pattern: std.bytes.Bytes,
+    priv negated: bool,
+    priv dir_only: bool,
+    priv anchored: bool,
+    priv score: u64,
+    priv is_anc: bool,
+    priv is_git: bool,
+}
+
+pub struct Ignore {
+    priv bases: Vec<std.bytes.Bytes>,
+    priv rules: Vec<Rule>,
+    priv raw_rules: Vec<RawRule>,
+    priv is_ancestor: Vec<bool>,
+    /// Combined UTF-8 and raw rule count masking earlier Git-tier rules (`Exclude` and
+    /// `Gitignore`, whose 1-based `score & SCORE_SEQ_MASK` is `<= git_floor`) inside a nested
+    /// repository or submodule.
+    priv git_floor: u64,
+    priv exact: std.Map<str, u64>,
+    priv ext: std.Map<str, u64>,
+    priv prev_rule: Vec<u64>,
+    priv meta: Vec<RuleMeta>,
+    priv general: Vec<u64>,
+    /// `rg --ignore-file-case-insensitive`: rules and queried paths compare under ASCII fold.
+    /// Rule patterns keep their exact bytes (so `[...]` classes, `[[:upper:]]` and ranges like
+    /// `[A-_]` still mean what the file says); only the `exact`/`ext` bucket keys and Bloom
+    /// masks are stored folded, and the matchers fold literal bytes while matching.
+    priv case_mode: CaseMode,
+    priv exact_files: u64,
+    priv ext_files: u64,
+    priv general_files: u64,
+    priv exact_b0: u64,
+    priv exact_b1: u64,
+    priv ext_b0: u64,
+    priv ext_b1: u64,
+    priv max_ext_score: u64,
+    priv max_gen_score: u64,
+    priv max_tier: u8,
+    priv gen_fb: HintBucket,
+    priv gen_lb: HintBucket,
+    priv gen_pf: HintBucket,
+    priv gen_nc: MaskBucket,
+    priv gen_pc: MaskBucket,
+    priv gen_rest: Vec<u32>,
+    priv snaps: Vec<FilterSnap>,
+}
+
+pub fn Ignore.empty() -> Ignore {
+    Ignore {
+        bases: Vec.new(), rules: Vec.new(), raw_rules: Vec.new(), is_ancestor: Vec.new(), git_floor: 0u64,
+        exact: std.Map.new(), ext: std.Map.new(),
+        prev_rule: Vec.new(), meta: Vec.new(), general: Vec.new(),
+        case_mode: CaseMode.Sensitive, exact_files: 0u64, ext_files: 0u64, general_files: 0u64,
+        exact_b0: 0u64, exact_b1: 0u64, ext_b0: 0u64, ext_b1: 0u64,
+        max_ext_score: 0u64, max_gen_score: 0u64, max_tier: 0u8,
+        gen_fb: HintBucket { hints: [], idxs: [] }, gen_lb: HintBucket { hints: [], idxs: [] }, gen_pf: HintBucket { hints: [], idxs: [] },
+        gen_nc: MaskBucket { masks: [], idxs: [] }, gen_pc: MaskBucket { masks: [], idxs: [] }, gen_rest: [],
+        snaps: Vec.new(),
+    }
+}
+
+/// Combined count of UTF-8 and raw-byte ignore rules currently loaded in `ig`.
+@inline
+priv fn Ignore.total_rules(ig: Ignore) -> u64 {
+    ig.rules.len() + ig.raw_rules.len()
+}
+
+/// Whether `ig` holds any UTF-8 or raw-byte ignore rules.
+@inline
+pub fn Ignore.has_any_rules(ig: Ignore) -> bool {
+    ig.rules.len() > 0u64 || ig.raw_rules.len() > 0u64
+}
+
+/// Fixes whether this stack folds ASCII case. Bucket keys and Bloom masks are indexed folded, so
+/// it is only ever set on a stack that has no rules yet (every loader sets it before its first file).
+pub fn Ignore.set_fold(mut ig: Ignore, case_mode: CaseMode) {
+    if ig.has_any_rules() { return }
+    ig.case_mode = case_mode
+}
+
+/// Whether this stack compares ignore rules case-insensitively.
+@inline
+pub fn Ignore.is_fold(ig: Ignore) -> bool { ig.case_mode is CaseMode.Insensitive }
+
+@overflow(wrap)
+priv fn Ignore.rebuild_filters(mut ig: Ignore) {
+    ig.exact_b0 = 0u64; ig.exact_b1 = 0u64; ig.ext_b0 = 0u64; ig.ext_b1 = 0u64
+    ig.max_ext_score = 0u64; ig.max_gen_score = 0u64; ig.max_tier = 0u8
+    for i in 0..ig.meta.len() {
+        let m: RuleMeta = ig.meta[i]
+        let tr: u8 = (m.score >> 56u64).to_u8()
+        if tr > ig.max_tier { ig.max_tier = tr }
+        match m.bucket {
+            Bucket.Exact => {
+                let klo: u64 = m.key_off.to_u64()
+                let (b0, b1) = bloom_bits(ig.rules[i].pattern, klo, klo + m.key_len.to_u64(), ig.case_mode)
+                ig.exact_b0 = ig.exact_b0 | b0; ig.exact_b1 = ig.exact_b1 | b1
+            },
+            Bucket.Ext => {
+                let klo: u64 = m.key_off.to_u64()
+                let (b0, b1) = bloom_bits(ig.rules[i].pattern, klo, klo + m.key_len.to_u64(), ig.case_mode)
+                ig.ext_b0 = ig.ext_b0 | b0; ig.ext_b1 = ig.ext_b1 | b1
+                if m.score > ig.max_ext_score { ig.max_ext_score = m.score }
+            },
+            Bucket.General => if m.score > ig.max_gen_score { ig.max_gen_score = m.score },
+        }
+    }
+    for r in ig.raw_rules { let tr: u8 = (r.score >> 56u64).to_u8(); if tr > ig.max_tier { ig.max_tier = tr } }
+}
+
+/// The stack's size, which `rewind` cuts it back to when a directory's walk ends.
+@inline
+pub fn Ignore.mark(ig: Ignore) -> (u64, u64) { (ig.bases.len(), ig.rules.len()) }
+
+@overflow(wrap)
+pub fn Ignore.rewind(mut ig: Ignore, mark: (u64, u64)) {
+    let (at_base, at_rule) = mark
+    if at_base == ig.bases.len() && at_rule == ig.rules.len() { return }
+    let i: u64 = ig.rules.len()
+    let restored_filters: bool = false
+    if at_base == 0u64 && at_rule == 0u64 {
+        ig.exact_b0 = 0u64; ig.exact_b1 = 0u64; ig.ext_b0 = 0u64; ig.ext_b1 = 0u64
+        ig.max_ext_score = 0u64; ig.max_gen_score = 0u64; ig.max_tier = 0u8
+        restored_filters = true
+    } else if at_base < ig.snaps.len() && ig.snaps[at_base].at_rule == at_rule {
+        let sn: FilterSnap = ig.snaps[at_base]
+        ig.exact_b0 = sn.exact_b0; ig.exact_b1 = sn.exact_b1; ig.ext_b0 = sn.ext_b0; ig.ext_b1 = sn.ext_b1
+        ig.max_ext_score = sn.max_ext_score; ig.max_gen_score = sn.max_gen_score; ig.max_tier = sn.max_tier
+        restored_filters = true
+    }
+    let popped_gen: bool = false
+    if at_rule == 0u64 && i > 64u64 {
+        if ig.exact.len() > 0u64 { ig.exact.clear() }
+        if ig.ext.len() > 0u64 { ig.ext.clear() }
+        popped_gen = ig.general.len() > 0u64
+        ig.general.truncate(0u64)
+        ig.exact_files = 0u64; ig.ext_files = 0u64; ig.general_files = 0u64
+    } else {
+        while i > at_rule {
+            i = i - 1u64
+            let m: RuleMeta = ig.meta[i]
+            let prev: u64 = ig.prev_rule[i]
+            let is_file_rule: bool = (m.flags & FLAG_DIR_ONLY) == 0u8
+            match m.bucket {
+                Bucket.Exact => {
+                    let klo: u64 = m.key_off.to_u64()
+                    bucket_pop_fold(mut ig.exact, ig.rules[i].pattern, klo, klo + m.key_len.to_u64(), ig.case_mode, prev)
+                    if is_file_rule { ig.exact_files = ig.exact_files - 1u64 }
+                },
+                Bucket.Ext => {
+                    let klo: u64 = m.key_off.to_u64()
+                    bucket_pop_fold(mut ig.ext, ig.rules[i].pattern, klo, klo + m.key_len.to_u64(), ig.case_mode, prev)
+                    if is_file_rule { ig.ext_files = ig.ext_files - 1u64 }
+                },
+                Bucket.General => {
+                    ig.general.truncate(ig.general.len() - 1u64)
+                    if is_file_rule { ig.general_files = ig.general_files - 1u64 }
+                    popped_gen = true
+                },
+            }
+        }
+    }
+    if popped_gen {
+        ig.gen_fb.hints.truncate(trunc_rule_idxs(mut ig.gen_fb.idxs, at_rule))
+        ig.gen_lb.hints.truncate(trunc_rule_idxs(mut ig.gen_lb.idxs, at_rule))
+        ig.gen_pf.hints.truncate(trunc_rule_idxs(mut ig.gen_pf.idxs, at_rule))
+        ig.gen_nc.masks.truncate(trunc_rule_idxs(mut ig.gen_nc.idxs, at_rule))
+        ig.gen_pc.masks.truncate(trunc_rule_idxs(mut ig.gen_pc.idxs, at_rule))
+        let _ = trunc_rule_idxs(mut ig.gen_rest, at_rule)
+    }
+    let rlen: u64 = ig.raw_rules.len()
+    while rlen > 0u64 && ig.raw_rules[rlen - 1u64].base >= at_base { rlen = rlen - 1u64 }
+    ig.raw_rules.truncate(rlen)
+    ig.bases.truncate(at_base)
+    ig.is_ancestor.truncate(at_base)
+    ig.snaps.truncate(at_base)
+    ig.rules.truncate(at_rule)
+    ig.prev_rule.truncate(at_rule)
+    ig.meta.truncate(at_rule)
+    if !restored_filters { ig.rebuild_filters() }
+    let total: u64 = ig.total_rules()
+    if ig.git_floor > total { ig.git_floor = total }
+}
+
+/// Sets `git_floor` to the current combined UTF-8 and raw rule count, returning the previous floor
+/// for frame restore.
+pub fn Ignore.enter_repo(mut ig: Ignore) -> u64 {
+    let prev: u64 = ig.git_floor
+    ig.git_floor = ig.total_rules()
+    prev
+}
+
+@inline
+pub fn Ignore.peek_repo(ig: Ignore) -> u64 { ig.git_floor }
+
+@inline
+pub fn Ignore.restore_repo(mut ig: Ignore, prev: u64) {
+    let total: u64 = ig.total_rules()
+    ig.git_floor = if prev <= total { prev } else { total }
+}

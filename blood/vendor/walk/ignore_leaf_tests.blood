@@ -1,0 +1,52 @@
+/// Regression tests for `leaf_of_bytes_in` multi-slash roots and `Ignore` / `EntryScratch` invariants.
+namespace walk
+
+test "leaf_of_bytes_in collapses POSIX multi-slash roots to a single slash" {
+    assert std.bytes.eq(leaf_of_bytes_in(b"/", std.path.PathFlavor.Posix), b"/")
+    assert std.bytes.eq(leaf_of_bytes_in(b"//", std.path.PathFlavor.Posix), b"/")
+    assert std.bytes.eq(leaf_of_bytes_in(b"///", std.path.PathFlavor.Posix), b"/")
+    assert std.bytes.eq(leaf_of_bytes_in(b"/dir/file///", std.path.PathFlavor.Posix), b"file")
+    assert std.bytes.eq(leaf_of_bytes_in(b"file/", std.path.PathFlavor.Posix), b"file")
+    assert std.bytes.eq(leaf_of_bytes_in(b"", std.path.PathFlavor.Posix), b"")
+
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:\\\\", std.path.PathFlavor.Windows), b"C:\\")
+    assert std.bytes.eq(leaf_of_bytes_in(b"\\\\server\\share\\", std.path.PathFlavor.Windows), b"\\\\server\\share")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:\\dir\\", std.path.PathFlavor.Windows), b"dir")
+}
+
+test "leaf_of_bytes_in handles Windows DriveRel paths with and without separators" {
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:", std.path.PathFlavor.Windows), b"C:")
+    assert std.bytes.eq(leaf_of_bytes_in(b"c:", std.path.PathFlavor.Windows), b"c:")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:foo", std.path.PathFlavor.Windows), b"foo")
+    assert std.bytes.eq(leaf_of_bytes_in(b"c:foo", std.path.PathFlavor.Windows), b"foo")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:.hidden", std.path.PathFlavor.Windows), b".hidden")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:foo\\", std.path.PathFlavor.Windows), b"foo")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:foo\\\\", std.path.PathFlavor.Windows), b"foo")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:foo/", std.path.PathFlavor.Windows), b"foo")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:foo\\bar", std.path.PathFlavor.Windows), b"bar")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:foo\\bar\\\\", std.path.PathFlavor.Windows), b"bar")
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:foo/bar/", std.path.PathFlavor.Windows), b"bar")
+    // POSIX treats C:foo as a literal filename.
+    assert std.bytes.eq(leaf_of_bytes_in(b"C:foo", std.path.PathFlavor.Posix), b"C:foo")
+}
+
+test "Ignore and EntryScratch keep rules and scratch buffers aligned across rewind and reuse" {
+    let ig: Ignore = Ignore.empty()
+    assert !ig.has_any_rules() && ig.rules.len() == 0u64
+    ig.add("", "*.log\n!keep.log\n")
+    let snap = ig.mark()
+    ig.add("sub", "secret.txt\n")
+    assert ig.has_any_rules() && ig.bases.len() == 2u64 && ig.rules.len() == 3u64
+
+    let scratch: EntryScratch = EntryScratch.new()
+    assert ignore_verdict_entry(ig, b"sub", b"secret.txt", .File, mut scratch) is Option.Some(true)
+    scratch.reset()
+    assert ignore_verdict_entry(ig, b"sub", b"keep.log", .File, mut scratch) is Option.Some(false)
+    scratch.reset()
+    assert ignore_verdict_entry(ig, b"sub", b"drop.log", .File, mut scratch) is Option.Some(true)
+
+    ig.rewind(snap)
+    assert ig.bases.len() == 1u64 && ig.rules.len() == 2u64
+    scratch.reset()
+    assert ignore_verdict_entry(ig, b"sub", b"secret.txt", .File, mut scratch) is Option.None
+}

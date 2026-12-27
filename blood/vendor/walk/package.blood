@@ -1,0 +1,13 @@
+/// `walk`: the one directory walk behind `bgrep` and `bfd`. One `Fs.list` per directory (each
+/// entry carries its kind from the kernel, so nothing `lstat`s it), `.gitignore`, `.ignore` and
+/// `.git/info/exclude` read out of that same listing, and a forward-only glob matcher that never
+/// backtracks exponentially. Pure Blood, no C sources and no `unsafe`; the one foreign symbol is
+/// Darwin's `getattrlistbulk(2)` in `darwin_bulk.blood`, which returns a directory's names, kinds,
+/// modes, sizes and mtimes in one syscall. Each function's `needs {}` lists what it uses.
+Package {
+    name: "walk"
+    src: "."
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs, .Process, .Scheduler]
+    ffi: Ffi { symbols: ["getattrlistbulk"] }
+}

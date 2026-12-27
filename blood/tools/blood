@@ -1,0 +1,9 @@
+#!/bin/zsh
+# Runs the pinned Blood compiler (0.0.22) with no network and writes only inside this checkout and its temp folder.
+# At most two compilers run at once on this Mac (Felix: at most two heavy jobs at a time).
+TC=/Users/felix/Projects/_data/blood-toolchain; ROOT=${0:A:h:h}; mkdir -p $ROOT/.tmp/home $ROOT/.tmp/t
+SB=$ROOT/.tmp/box.sb; [[ -f $SB ]] || print -r -- "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (subpath \"$ROOT\") (subpath \"/dev\") (regex \"^/private/var/folders/.*/xcrun_db\"))" > $SB
+SLOT=
+while [[ -z $SLOT ]]; do for i in 1 2; do d=/tmp/smb-compiler-$i.lock; if mkdir $d 2>/dev/null; then SLOT=$d; print $$ > $d/pid; break; fi; p=$(cat $d/pid 2>/dev/null); if [[ -n $p ]] && ! kill -0 $p 2>/dev/null; then rm -f $d/pid; rmdir $d 2>/dev/null; fi; done; [[ -z $SLOT ]] && sleep 0.3; done
+trap 'rm -f $SLOT/pid; rmdir $SLOT 2>/dev/null' EXIT INT TERM
+env -i HOME=$ROOT/.tmp/home TMPDIR=$ROOT/.tmp/t PATH=$TC/0.0.22:/usr/bin:/bin:/usr/sbin:/sbin BLOOD_OFFLINE=1 BLOOD_TOOLCHAIN=local BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang BLOOD_WASM_LD=$TC/lld/bin/wasm-ld sandbox-exec -f $SB blood "$@"
