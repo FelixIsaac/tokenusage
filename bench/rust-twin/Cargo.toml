@@ -1,0 +1,16 @@
+[package]
+name = "tu-twin"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "The Blood port of tu, translated back to Rust function by function, to tell the design from the language."
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+libc = "0.2"
+memchr = "2.8"
+
+[profile.release]
+lto = "thin"
+
+[workspace]
