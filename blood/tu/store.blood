@@ -8,7 +8,7 @@ namespace tu
 priv const MAGIC: u32 = 0x3142_5554u32
 priv const HEAD: u64 = 40u64
 priv const EV_BYTES: u64 = 52u64
-priv const CHUNK: u64 = 4_194_304u64
+priv const CHUNK: u64 = 1_048_576u64
 priv const LONGEST_LINE: u64 = 10_485_760u64
 
 priv const SKIP_DIRS: [str; 15] = [
@@ -142,7 +142,11 @@ fn read_log(cache: [u8], job: Job, mut buf: Vec<u8>) -> Option<std.bytes.Bytes> 
     let kept: u64 = 0u64   // bytes of an unfinished line at the front of `buf`
     let done: u64 = from   // the end of the last finished line, in the file
     loop {
-        let got: u64 = try { fd.pread(mut buf.slice_mut(kept, buf.len()), at)? } catch { std.os.Errno { .. } => return .None }
+        // The listing gave the size, so the end needs no extra read to find it.
+        let to: u64 = if at < job.size { std.num.min(buf.len(), kept + (job.size - at)) } else { kept }
+        let got: u64 = if to == kept { 0u64 } else {
+            try { fd.pread(mut buf.slice_mut(kept, to), at)? } catch { std.os.Errno { .. } => return .None }
+        }
         at = at + got
         let have: u64 = kept + got
         if got == 0u64 {
@@ -242,7 +246,7 @@ struct Found { hits: Vec<u64>, fresh: Vec<std.bytes.Bytes>, files: u64 }
 
 /// Finds the logs under `root` and reads the ones that are new or changed. `stat_each` asks for
 /// every size on its own instead of with the listing; it is there to measure what that costs.
-fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool) -> Found needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64) -> Found needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
     let found: Found = Found { hits: [], fresh: [], files: 0u64 }
     let top: std.os.DirFd = try { std.os.DirFd.open_path_bytes(root, true)? } catch { std.os.Errno { .. } => return found }
     defer std.os.DirFd.close_quiet(move top)
@@ -272,20 +276,27 @@ fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool) -> Found ne
 
     // Biggest first, so that one long log doesn't finish alone at the end.
     jobs.sort_unstable_by(|a: Job, b: Job| -> std.Ordering { b.size.cmp(a.size) })
-    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    // macOS opens files almost one at a time, however many threads ask. So a few workers take the
+    // small files, which are mostly opening, while the others scan the big ones.
+    let taken: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let front: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let back: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let readers: u64 = std.num.min(workers, jobs.len())
-    let made: Vec<Vec<std.bytes.Bytes>> = std.tasks.run_workers<Vec<std.bytes.Bytes>>(readers, |_w: u64| -> Vec<std.bytes.Bytes> {
+    let made: Vec<Vec<std.bytes.Bytes>> = std.tasks.run_workers<Vec<std.bytes.Bytes>>(readers, |w: u64| -> Vec<std.bytes.Bytes> {
         let out: Vec<std.bytes.Bytes> = []
         let buf: Vec<u8> = []
         loop {
-            let i: u64 = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
-            if i >= jobs.len() { break }
+            if taken.fetch_add(1u64, std.sync.Ordering.Relaxed) >= jobs.len() { break }
+            let i: u64 = if w < small { jobs.len() - 1u64 - back.fetch_add(1u64, std.sync.Ordering.Relaxed) }
+                else { front.fetch_add(1u64, std.sync.Ordering.Relaxed) }
             let entry: Option<std.bytes.Bytes> = read_log(known, jobs[i], mut buf)
             if move entry is .Some(e) { out.push(move e) }
         }
         out
     })
-    let _ = std.sync.Atomic.into_inner<u64>(move next)
+    let _ = std.sync.Atomic.into_inner<u64>(move taken)
+    let _ = std.sync.Atomic.into_inner<u64>(move front)
+    let _ = std.sync.Atomic.into_inner<u64>(move back)
     for m in move made { found.fresh.append_move(move m) }
     found
 }

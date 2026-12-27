@@ -67,20 +67,19 @@ priv struct Counts {
 
 /// Stores a token count when `key` names one.
 priv fn Counts.read(mut c: Counts, d: [u8], key: Span, at: u64) {
-    let k: [u8] = d[key.a..key.b]
-    if k.len < 11u64 { return }
-    if std.bytes.eq(k, b"input_tokens") { c.inp = count_at(d, at) }
-    else if std.bytes.eq(k, b"cache_creation_input_tokens") { c.cw = count_at(d, at) }
-    else if std.bytes.eq(k, b"cache_read_input_tokens") { c.cr = count_at(d, at) }
-    else if std.bytes.eq(k, b"output_tokens") { c.out = count_at(d, at) }
-    else if std.bytes.eq(k, b"reasoning_output_tokens") { c.rs = count_at(d, at) }
-    else if std.bytes.eq(k, b"inputTokens") { c.inp2 = count_at(d, at) }
-    else if std.bytes.eq(k, b"outputTokens") { c.out2 = count_at(d, at) }
-    else if std.bytes.eq(k, b"cacheCreationInputTokens") { c.cw2 = count_at(d, at) }
-    else if std.bytes.eq(k, b"cacheReadInputTokens") { c.cr2 = count_at(d, at) }
-    else if std.bytes.eq(k, b"cached_input_tokens") { c.cd = count_at(d, at) }
-    else if std.bytes.eq(k, b"cachedInputTokens") { c.cd2 = count_at(d, at) }
-    else if std.bytes.eq(k, b"reasoningOutputTokens") { c.rs2 = count_at(d, at) }
+    if key.b - key.a < 11u64 { return }
+    if is_word(d, key, b"input_tokens") { c.inp = count_at(d, at) }
+    else if is_word(d, key, b"cache_creation_input_tokens") { c.cw = count_at(d, at) }
+    else if is_word(d, key, b"cache_read_input_tokens") { c.cr = count_at(d, at) }
+    else if is_word(d, key, b"output_tokens") { c.out = count_at(d, at) }
+    else if is_word(d, key, b"reasoning_output_tokens") { c.rs = count_at(d, at) }
+    else if is_word(d, key, b"inputTokens") { c.inp2 = count_at(d, at) }
+    else if is_word(d, key, b"outputTokens") { c.out2 = count_at(d, at) }
+    else if is_word(d, key, b"cacheCreationInputTokens") { c.cw2 = count_at(d, at) }
+    else if is_word(d, key, b"cacheReadInputTokens") { c.cr2 = count_at(d, at) }
+    else if is_word(d, key, b"cached_input_tokens") { c.cd = count_at(d, at) }
+    else if is_word(d, key, b"cachedInputTokens") { c.cd2 = count_at(d, at) }
+    else if is_word(d, key, b"reasoningOutputTokens") { c.rs2 = count_at(d, at) }
 }
 
 @inline

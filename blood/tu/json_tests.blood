@@ -1,0 +1,77 @@
+namespace tu
+
+/// The plain way: one byte at a time.
+priv fn skip_slowly(d: [u8], from: u64) -> u64 {
+    let depth: u64 = 1u64
+    let i: u64 = from
+    let inside: bool = false
+    while i < d.len {
+        let x: u8 = d[i]
+        i = i + 1u64
+        if inside {
+            if x == 92u8 { i = i + 1u64 } else if x == 34u8 { inside = false }
+        }
+        else if x == 34u8 { inside = true }
+        else if x == 123u8 || x == 91u8 { depth = depth + 1u64 }
+        else if x == 125u8 || x == 93u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return i }
+        }
+    }
+    BAD
+}
+
+@overflow(wrap)
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed ^ (seed << 13u64)
+    seed = seed ^ (seed >> 7u64)
+    seed = seed ^ (seed << 17u64)
+    seed
+}
+
+/// Text that is hard on purpose: many quotes, runs of backslashes, brackets in and out of strings.
+priv fn awkward(mut seed: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let inside: bool = false
+    while out.len() < len {
+        let r: u64 = next(mut seed) % 100u64
+        if inside {
+            if r < 20u64 { out.push(92u8); out.push(if r < 10u64 { 92u8 } else { 34u8 }) }
+            else if r < 35u64 { out.push(34u8); inside = false }
+            else if r < 60u64 { out.push([123u8, 125u8, 91u8, 93u8][r % 4u64]) }
+            else { out.push(97u8) }
+        }
+        else if r < 30u64 { out.push(34u8); inside = true }
+        else if r < 55u64 { out.push([123u8, 91u8][r % 2u64]) }
+        else if r < 70u64 { out.push([125u8, 93u8][r % 2u64]) }
+        else { out.push([44u8, 58u8, 32u8, 49u8][r % 4u64]) }
+    }
+    out
+}
+
+test "skipping 64 bytes at a time ends where the plain way ends" {
+    let seed: u64 = 88172645463325252u64
+    let found: u64 = 0u64
+    for _n: u64 in 0..40000u64 {
+        let len: u64 = next(mut seed) % 400u64
+        // Spaces in front move everything along, so that each case falls differently on the blocks.
+        let from: u64 = next(mut seed) % 70u64
+        let t: Vec<u8> = Vec.filled<u8>(from, 32u8)
+        t.append_move(awkward(mut seed, len))
+        // Close everything that may still be open, so that most texts have an end.
+        if next(mut seed) % 4u64 != 0u64 { t.push(34u8); for _k: u64 in 0..200u64 { t.push(125u8) } }
+        let want: u64 = skip_slowly(t.view_of(), from)
+        assert skip_nested(t.view_of(), from) == want
+        if want != BAD { found = found + 1u64 }
+    }
+    assert found > 20000u64
+}
+
+test "values of every kind are skipped" {
+    let d: str = r#"{"a":[1,{"b":"]}\\"}],"c":"x\"y"} ,12.5e3,"z","#
+    assert skip_value(d, 0u64) == 33u64
+    assert skip_value(d, 5u64) == 21u64
+    assert skip_value(d, 35u64) == 41u64
+    assert skip_value(d, 42u64) == 45u64
+    assert skip_value(d, d.len()) == BAD
+}

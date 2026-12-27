@@ -31,6 +31,92 @@ fn string_end(d: [u8], from: u64) -> u64 {
     BAD
 }
 
+/// One bit for every byte of the 64 from `at` that equals `c`, the first byte lowest.
+@inline(always)
+priv fn bits_of(v0: simd<u8, 16>, v1: simd<u8, 16>, v2: simd<u8, 16>, v3: simd<u8, 16>, c: u8) -> u64 {
+    let lo: u32 = (v0 == c).bitmask() | ((v1 == c).bitmask() << 16u32)
+    let hi: u32 = (v2 == c).bitmask() | ((v3 == c).bitmask() << 16u32)
+    lo.to_u64() | (hi.to_u64() << 32u64)
+}
+
+/// The offset just after the bracket that closes an object or array whose contents start at
+/// `from`, or [[BAD]]. Most of a log is message text nobody asked for, so it goes 64 bytes at a
+/// time: which bytes are inside strings follows from the quotes alone, and only brackets outside
+/// them count. The arithmetic for quotes and backslashes is simdjson's (Langdale and Lemire).
+@overflow(wrap)
+fn skip_nested(d: [u8], from: u64) -> u64 {
+    let depth: u64 = 1u64
+    let i: u64 = from
+    let inside: u64 = 0u64    // all ones while in a string
+    let escaped: u64 = 0u64   // 1 when the next byte follows an unpaired backslash
+    let fold: simd<u8, 16> = std.simd.u8x16.splat(32u8)
+    while i + 64u64 <= d.len {
+        let v0: simd<u8, 16> = std.simd.u8x16.load(d, i)
+        let v1: simd<u8, 16> = std.simd.u8x16.load(d, i + 16u64)
+        let v2: simd<u8, 16> = std.simd.u8x16.load(d, i + 32u64)
+        let v3: simd<u8, 16> = std.simd.u8x16.load(d, i + 48u64)
+        let quotes: u64 = bits_of(v0, v1, v2, v3, 34u8)
+        if escaped != 0u64 || (((v0 == 92u8) | (v1 == 92u8)) | ((v2 == 92u8) | (v3 == 92u8))).any() {
+            let b: u64 = bits_of(v0, v1, v2, v3, 92u8) & ~escaped
+            let after: u64 = (b << 1u64) | escaped
+            let odd: u64 = b & 0xaaaa_aaaa_aaaa_aaaau64 & ~after
+            let sum: u64 = odd + b
+            escaped = if sum < b { 1u64 } else { 0u64 }
+            quotes = quotes & ~((0x5555_5555_5555_5555u64 ^ (sum << 1u64)) & after)
+        }
+        let s: u64 = quotes ^ (quotes << 1u64)
+        s = s ^ (s << 2u64)
+        s = s ^ (s << 4u64)
+        s = s ^ (s << 8u64)
+        s = s ^ (s << 16u64)
+        s = s ^ (s << 32u64)
+        s = s ^ inside
+        inside = 0u64 - (s >> 63u64)
+        if s != 0xffff_ffff_ffff_ffffu64 {
+            // `[` and `]` differ from `{` and `}` in one bit.
+            let w0: simd<u8, 16> = v0 | fold
+            let w1: simd<u8, 16> = v1 | fold
+            let w2: simd<u8, 16> = v2 | fold
+            let w3: simd<u8, 16> = v3 | fold
+            let open: u64 = bits_of(w0, w1, w2, w3, 123u8) & ~s
+            let shut: u64 = bits_of(w0, w1, w2, w3, 125u8) & ~s
+            if shut.popcount() >= depth {
+                let both: u64 = open | shut
+                while both != 0u64 {
+                    let low: u64 = both & (0u64 - both)
+                    if (shut & low) != 0u64 {
+                        depth = depth - 1u64
+                        if depth == 0u64 { return i + low.trailing_zeros() + 1u64 }
+                    } else { depth = depth + 1u64 }
+                    both = both ^ low
+                }
+            } else { depth = depth + open.popcount() - shut.popcount() }
+        }
+        i = i + 64u64
+    }
+    // Fewer than 64 bytes are left; finish one at a time from the same state.
+    if inside != 0u64 {
+        let e: u64 = string_end(d, i + escaped)
+        if e == BAD { return BAD }
+        i = e + 1u64
+    }
+    while i < d.len {
+        let x: u8 = d[i]
+        i = i + 1u64
+        if x == 34u8 {
+            let e: u64 = string_end(d, i)
+            if e == BAD { return BAD }
+            i = e + 1u64
+        }
+        else if x == 123u8 || x == 91u8 { depth = depth + 1u64 }
+        else if x == 125u8 || x == 93u8 {
+            depth = depth - 1u64
+            if depth == 0u64 { return i }
+        }
+    }
+    BAD
+}
+
 /// The offset just after the value that starts at `at`, or [[BAD]].
 fn skip_value(d: [u8], at: u64) -> u64 {
     if at >= d.len { return BAD }
@@ -39,26 +125,7 @@ fn skip_value(d: [u8], at: u64) -> u64 {
         let e: u64 = string_end(d, at + 1u64)
         return if e == BAD { BAD } else { e + 1u64 }
     }
-    if c == 123u8 || c == 91u8 {
-        let depth: u64 = 1u64
-        let i: u64 = at + 1u64
-        while i < d.len {
-            let x: u8 = d[i]
-            if x == 34u8 {
-                let e: u64 = string_end(d, i + 1u64)
-                if e == BAD { return BAD }
-                i = e + 1u64
-            } else {
-                i = i + 1u64
-                if x == 123u8 || x == 91u8 { depth = depth + 1u64 }
-                else if x == 125u8 || x == 93u8 {
-                    depth = depth - 1u64
-                    if depth == 0u64 { return i }
-                }
-            }
-        }
-        return BAD
-    }
+    if c == 123u8 || c == 91u8 { return skip_nested(d, at + 1u64) }
     let i: u64 = at
     while i < d.len {
         let x: u8 = d[i]
@@ -109,8 +176,9 @@ fn string_at(d: [u8], at: u64) -> Option<Span> {
     if e == BAD { .None } else { .Some(Span { a: at + 1u64, b: e }) }
 }
 
-@inline
-fn is_word(d: [u8], s: Span, word: [u8]) -> bool { std.bytes.eq(d[s.a..s.b], word) }
+/// Lengths first: most names a line is asked about differ in length already.
+@inline(always)
+fn is_word(d: [u8], s: Span, word: [u8]) -> bool { s.b - s.a == word.len && std.bytes.eq(d[s.a..s.b], word) }
 
 /// A count at `at`: a whole number, a decimal cut to its whole part, or a number in quotes.
 /// Negative numbers count as 0, and `null` as `.None`.
