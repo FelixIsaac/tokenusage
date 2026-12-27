@@ -13,6 +13,7 @@ To run it, put a frozen copy of some logs in `$TU_BENCH/home/.claude/projects`, 
 | `compare.py a.json b.json` | do two reports agree on every day, model and token count? |
 | `grow.py` | are logs that were cut off and then grew still counted right? |
 | `race.py 8 20` | how long does each take, when they take turns? |
+| `rounds.py collect`, `rounds.py show` | the same, sorted into quiet and busy moments |
 | `work.py 7` | how many instructions does each need? Hardly moves when the computer is busy |
 
 Results on 28 December 2026: Apple M5, 10 cores, 19,609 logs, 4.32 GB, files already in memory, other
@@ -41,5 +42,9 @@ A review of the Blood code later the same day led to three changes, tried one at
 | No overflow checks in the scanner: no gain, so they stay | 15.6 | |
 
 The times in the first table are from before these changes.
+
+**The first table is a busy computer.** With little else running (10 rounds, load 3 to 8, after the changes above) the gap is much
+smaller, from scratch in milliseconds: `tu` 1.14.0 641, twin with plain threads 577, twin 493, Blood 506. `rounds.py` sorts rounds by how
+idle the processor is and collects both cases; use its numbers, not the first table's, for any claim.
 
 `tu` 1.14.0 can do far more than the port; its other sources, its history and its quota checks were switched off.

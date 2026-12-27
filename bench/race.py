@@ -17,5 +17,5 @@ def go(p,n):
             w=time.perf_counter()-t; b=resource.getrusage(resource.RUSAGE_CHILDREN)
             R[k].append((w*1e3,b.ru_nivcsw-a.ru_nivcsw,(b.ru_utime+b.ru_stime-a.ru_utime-a.ru_stime)*1e3))
 print('load',[round(x) for x in os.getloadavg()]); go('scratch',int(sys.argv[1])); go('cached',int(sys.argv[2])); print('load',[round(x) for x in os.getloadavg()])
-print(f"{'':30}{'best ms':>9}{'median':>9}{'cpu ms':>9}{'pushed off':>12}")
-for k,r in R.items(): print(f"{k:30}{min(x[0] for x in r):>9.0f}{st.median(x[0] for x in r):>9.0f}{st.median(x[2] for x in r):>9.0f}{st.median(x[1] for x in r):>12.0f}")
+print(f"{'':30}{'n':>4}{'best ms':>9}{'quarter':>9}{'median':>9}{'3/4':>7}{'cpu ms':>9}{'pushed off':>12}")
+for k,r in R.items(): print(f"{k:30}{len(r):>4}{min(x[0] for x in r):>9.0f}{st.quantiles([x[0] for x in r])[0]:>9.0f}{st.median(x[0] for x in r):>9.0f}{st.quantiles([x[0] for x in r])[2]:>7.0f}{st.median(x[2] for x in r):>9.0f}{st.median(x[1] for x in r):>12.0f}")
