@@ -183,14 +183,14 @@ priv fn skip_dir(leaf: [u8]) -> bool {
 }
 
 /// Lists folders from the pool until none are left.
-priv fn walk_some(root: std.os.DirFd, root_len: u32, pool: Pool, cache: [u8], index: Map<u64, u64>) -> Part
+priv fn walk_some(root: std.os.DirFd, root_len: u32, pool: Pool, cache: [u8], index: Map<u64, u64>, stat_each: bool) -> Part
     needs { std.os.Libc, walk.DarwinBulkSys } {
     let part: Part = Part { hits: [], jobs: [] }
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     let names: std.bytes.Bytes = std.bytes.Bytes.new()
     let items: Vec<walk.RawDirItem> = []
     let cfg: walk.RawListConfig = walk.RawListConfig {
-        scan_ignore_dots: false, sort_entries: false, files_and_dirs_only: true, filter_files: true, want_meta: true,
+        scan_ignore_dots: false, sort_entries: false, files_and_dirs_only: true, filter_files: true, want_meta: !stat_each,
     }
     loop {
         let dir: Dir = try { pool.ch.recv()? } catch { std.sync.ChannelClosed {} => break }
@@ -240,8 +240,9 @@ priv fn walk_some(root: std.os.DirFd, root_len: u32, pool: Pool, cache: [u8], in
 /// Everything known about the logs under `root` after this run.
 struct Found { hits: Vec<u64>, fresh: Vec<std.bytes.Bytes>, files: u64 }
 
-/// Finds the logs under `root` and reads the ones that are new or changed.
-fn find_logs(root: str, cache: Cache, workers: u64) -> Found needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+/// Finds the logs under `root` and reads the ones that are new or changed. `stat_each` asks for
+/// every size on its own instead of with the listing; it is there to measure what that costs.
+fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool) -> Found needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
     let found: Found = Found { hits: [], fresh: [], files: 0u64 }
     let top: std.os.DirFd = try { std.os.DirFd.open_path_bytes(root, true)? } catch { std.os.Errno { .. } => return found }
     defer std.os.DirFd.close_quiet(move top)
@@ -254,7 +255,7 @@ fn find_logs(root: str, cache: Cache, workers: u64) -> Found needs { std.sys.Fs,
     let pool: Pool = Pool { ch: std.sync.Channel.unbounded<Dir>(), live: std.sync.Atomic.new<u64>(1u64) }
     let _ = pool.ch.send(Dir { path: move start })
     let parts: Vec<Part> = std.tasks.run_workers<Part>(workers, |_w: u64| -> Part {
-        walk_some(top, root_len, pool, known, cache.index)
+        walk_some(top, root_len, pool, known, cache.index, stat_each)
     })
     let Pool { ch, live } = move pool
     let _ = std.sync.Channel.into_vec<Dir>(move ch)

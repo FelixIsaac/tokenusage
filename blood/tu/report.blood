@@ -5,10 +5,11 @@
 /// worker without locks.
 namespace tu
 
+/// `cost` is in trillionths of a dollar: whole numbers add up the same in any order.
 @derive(Copy)
-struct Sum { inp: u64, cw: u64, cr: u64, out: u64, rs: u64, cost: f64 }
+struct Sum { inp: u64, cw: u64, cr: u64, out: u64, rs: u64, cost: i64 }
 
-fn Sum.zero() -> Sum { Sum { inp: 0u64, cw: 0u64, cr: 0u64, out: 0u64, rs: 0u64, cost: 0.0f64 } }
+fn Sum.zero() -> Sum { Sum { inp: 0u64, cw: 0u64, cr: 0u64, out: 0u64, rs: 0u64, cost: 0i64 } }
 fn Sum.total(s: Sum) -> u64 { s.inp + s.cw + s.cr + s.out }
 fn Sum.prompt(s: Sum) -> u64 { s.inp + s.cw + s.cr }
 fn Sum.add(mut s: Sum, o: Sum) {
@@ -156,7 +157,8 @@ fn add_up(
                 let cost: f64 = if (ev.flags & HAS_COST) != 0u8 { ev.cost }
                     else { match rates[ev.model.to_u64()] { .Some(r) => r.cost(ev), .None => 0.0f64 } }
                 let one: Sum = Sum {
-                    inp: ev.inp.to_u64(), cw: ev.cw.to_u64(), cr: ev.cr.to_u64(), out: ev.out.to_u64(), rs: ev.rs.to_u64(), cost,
+                    inp: ev.inp.to_u64(), cw: ev.cw.to_u64(), cr: ev.cr.to_u64(), out: ev.out.to_u64(), rs: ev.rs.to_u64(),
+                    cost: std.f64.round(cost * 1000000000000.0f64).to_i64(),
                 }
                 let key: u64 = (day + 1_000_000i64).to_u64() * 65536u64 + ev.model.to_u64()
                 let sum: Sum = out.lookup(key) ?? Sum.zero()
@@ -168,7 +170,7 @@ fn add_up(
     })
     let _ = std.sync.Atomic.into_inner<u64>(move turn)
 
-    let whole: std.OrderedMap<u64, Sum> = std.OrderedMap.new<u64, Sum>()
+    let whole: Map<u64, Sum> = Map.new<u64, Sum>()
     for part in move sums {
         for k: u64 in part.keys_view() {
             let day: i64 = (k / 65536u64).to_i64() - 1_000_000i64
@@ -179,9 +181,11 @@ fn add_up(
         }
     }
     let rows: Vec<Row> = []
-    for i: u64 in 0..whole.len() {
-        let k: u64 = whole.key_view_at(i)
-        let sum: Sum = whole.value_view_at(i)
+    let keys: Vec<u64> = whole.keys()
+    keys.sort()
+    for i: u64 in 0..keys.len() {
+        let k: u64 = keys[i]
+        let sum: Sum = whole.lookup(k) ?? Sum.zero()
         let key: i64 = (k / 65536u64).to_i64() - 1_000_000i64
         if rows.len() == 0u64 || rows[rows.len() - 1u64].key != key { rows.push(Row { key, total: Sum.zero(), models: [] }) }
         let last: u64 = rows.len() - 1u64
@@ -197,7 +201,7 @@ fn add_up(
 /// `2026-10-09` for a day or a week, `2026-10` for a month.
 fn Period.label(p: Period, key: i64) -> str {
     let s: str = std.time.format_date(std.time.civil_from_days(key))
-    if p == Period.Monthly { s[0u64..7u64].to_owned() } else { s }
+    if p == Period.Monthly { s[0u64..7u64].clone() } else { s }
 }
 
 priv fn put_sum(mut w: std.json.Writer, s: Sum) {
@@ -215,7 +219,7 @@ priv fn put_sum(mut w: std.json.Writer, s: Sum) {
     w.key("total_tokens")
     w.u64(s.total())
     w.key("cost_usd")
-    w.f64(s.cost)
+    w.f64(s.cost.to_f64() / 1000000000000.0f64)
     w.end_object()
 }
 

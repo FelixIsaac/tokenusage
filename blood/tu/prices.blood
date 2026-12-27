@@ -137,13 +137,13 @@ fn Prices.new() -> Prices {
 
 /// Lower case, without spaces around it, a gateway's prefix or a `[1m]` suffix.
 priv fn clean_model(name: str) -> str {
-    let t: str = name.trim().to_owned()
+    let t: str = name.trim().clone()
     for pre: str in ["f16x/", "svr/", "nov/", "f16/"] {
-        if t.starts_with(pre) { t = t[pre.len()..t.len()].to_owned(); break }
+        if t.starts_with(pre) { t = t[pre.len()..t.len()].clone(); break }
     }
     let cut: u64 = std.bytes.find_byte(t, 0u64, t.len(), 91u8)
-    t = t[0u64..cut].to_owned()
-    t.to_ascii_lower()
+    t = t[0u64..cut].clone()
+    std.text.ascii_lower_str(t)
 }
 
 priv const ENDINGS: [str; 13] = [
@@ -155,13 +155,13 @@ priv const ENDINGS: [str; 13] = [
 priv fn model_alias(key: str) -> str {
     let base: str = key.clone()
     for e: str in ENDINGS {
-        if key.ends_with(e) { base = key[0u64..(key.len() - e.len())].to_owned(); break }
+        if key.ends_with(e) { base = key[0u64..(key.len() - e.len())].clone(); break }
     }
     if base == "gemini-3.1-pro" { return "gemini-3.1-pro-preview" }
     if base == "gemini-3-pro" { return "gemini-3-pro-preview" }
     if base == "gemini-3-flash" { return "gemini-3-flash-preview" }
     if base == "grok-proxy" || base == "grok-build" { return "grok-4.5" }
-    if base.ends_with("-build") { return base[0u64..(base.len() - 6u64)].to_owned() }
+    if base.ends_with("-build") { return base[0u64..(base.len() - 6u64)].clone() }
     base
 }
 
@@ -185,7 +185,7 @@ priv fn Prices.by_prefix(p: Prices, key: str) -> Option<view Rate> {
 fn Prices.find(p: Prices, model: str) -> Option<view Rate> {
     let key: str = clean_model(model)
     let slash: u64 = match std.bytes.rfind_byte(key, 47u8) { .Some(at) => at + 1u64, .None => 0u64 }
-    let bare: str = key[slash..key.len()].to_owned()
+    let bare: str = key[slash..key.len()].clone()
     if bare == "" || bare == "<synthetic>" || bare == "synthetic" || bare == "opus" || bare == "sonnet"
         || bare == "haiku" || bare == "fable" { return .None }
     if p.listed(key) is .Some(r) { return .Some(r) }

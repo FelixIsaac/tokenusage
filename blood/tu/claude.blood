@@ -134,7 +134,7 @@ priv fn read_usage(d: [u8], at: u64) -> Option<Usage> {
 priv fn time_at(d: [u8], at: u64) -> Option<i64> {
     if string_at(d, at) is .Some(s) {
         let t: str = try { std.bytes.to_str(d[s.a..s.b])? } catch { std.Malformed { .. } => return .None }
-        return try { Option.Some(std.time.parse_rfc3339(t)?.ns.div_euclid(1_000_000i64)) }
+        return try { Option.Some(std.i64.div_floor(std.time.parse_rfc3339(t)?.ns, 1_000_000i64)) }
             catch { std.Malformed { .. } => Option.None }
     }
     let .Some(n) = count_at(d, at) else { return .None }
@@ -226,7 +226,7 @@ fn read_claude_line(d: [u8], mut names: Names, mut out: Vec<Ev>) {
             else if is_word(d, k, b"costUSD") {
                 let e: u64 = skip_value(d, v)
                 if e != BAD && d[v] != 110u8 {
-                    cost = try { std.parse.f64(std.bytes.to_str(d[v..e])?)? } catch { std.Malformed { .. } => -1.0f64 }
+                    cost = try { std.num.parse_f64_bytes(d[v..e])? } catch { std.Malformed { .. } => -1.0f64 }
                 }
             }
             else { n.read(d, k, v) }

@@ -2,7 +2,7 @@
 namespace tu
 
 priv struct Options {
-    period: Period = Period.Daily, json: bool = false, cache: bool = true, timing: bool = false,
+    period: Period = Period.Daily, json: bool = false, cache: bool = true, timing: bool = false, stat_each: bool = false,
     range: Range = Range { from: -1_000_000i64, to: 1_000_000i64 }, workers: u64 = 0u64,
 }
 
@@ -16,7 +16,7 @@ priv fn day_of(text: str) -> i64 fails { Usage_error } {
 
 priv fn read_options(args: Vec<str>) -> Options fails { Usage_error } {
     let o: Options = Options {}
-    let i: u64 = 1u64
+    let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
         let value: str = if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }
@@ -27,6 +27,7 @@ priv fn read_options(args: Vec<str>) -> Options fails { Usage_error } {
         else if a == "--json" || a == "-j" { o.json = true }
         else if a == "--no-cache" { o.cache = false }
         else if a == "--timing" { o.timing = true }
+        else if a == "--stat-each" { o.stat_each = true }
         else if a == "--since" || a == "-s" { o.range.from = day_of(value)?; i = i + 1u64 }
         else if a == "--until" || a == "-u" { o.range.to = day_of(value)?; i = i + 1u64 }
         else if a == "--workers" {
@@ -61,14 +62,18 @@ priv fn run(o: Options) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.
     mark(o.timing, "prices", mut t)
     let cache: Cache = Cache.open(if o.cache { cache_path.clone() } else { "" })
     mark(o.timing, "open cache", mut t)
-    let found: Found = find_logs("$home/.claude/projects", cache, workers)
+    let found: Found = find_logs("$home/.claude/projects", cache, workers, o.stat_each)
     mark(o.timing, "find and read ${found.files} logs, ${found.fresh.len()} new", mut t)
     let rows: Vec<Row> = add_up(cache, found, prices, o.period, o.range, 0i64, workers)
     mark(o.timing, "add up", mut t)
     if o.cache { cache.save(cache_path, found) }
     Cache.close(move cache)
     mark(o.timing, "save cache", mut t)
-    std.sys.Stdio.println(to_json(rows, o.period))
+    let text: str = to_json(rows, o.period)
+    try {
+        std.sys.Stdio.write_out(text)?
+        std.sys.Stdio.write_out("\n")?
+    } catch { std.sys.IoError { .. } => () }
 }
 
 pub fn main() -> u8 {
