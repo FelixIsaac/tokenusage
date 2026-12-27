@@ -40,6 +40,8 @@ with tempfile.TemporaryDirectory(dir=B,prefix='rw.') as H:
                 m=os.stat(d).st_mtime_ns
                 if seen.get(d)!=m: clock+=1; os.utime(d,(clock,clock)); seen[d]=os.stat(d).st_mtime_ns
         c,f=run(),run('--no-cache')
-        if c!=f: bad+=1; print('batch',b,did,'differs')
+        if c!=f:
+            bad+=1; print('batch',b,did,'differs'); C,F=(json.loads(x)['totals'] for x in (c,f)); print('  cached',C,'\n  fresh ',F)
+            if os.environ.get('KEEP') and bad==1: shutil.copytree(H,os.environ['KEEP'],symlinks=True); open(os.environ['KEEP']+'/c.json','w').write(c); open(os.environ['KEEP']+'/f.json','w').write(f)
         if bad>4: break
     print(b+1,'batches,',len(files()),'logs at the end,',bad,'wrong')

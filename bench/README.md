@@ -14,6 +14,8 @@ To run it, put a frozen copy of some logs in `$TU_BENCH/home/.claude/projects`, 
 | `grow.py` | are logs that were cut off and then grew still counted right? |
 | `race.py 8 20` | how long does each take, when they take turns? |
 | `rounds.py collect`, `rounds.py show` | the same, sorted into quiet and busy moments |
+| `cold.py 3` | the first run after a restart: files on disk, not in memory |
+| `rewrite.py`, `torture.py 150 SEED` | does the cache notice every kind of change to the logs? |
 | `work.py 7` | how many instructions does each need? Hardly moves when the computer is busy |
 
 Results on 28 December 2026: Apple M5, 10 cores, 19,609 logs, 4.32 GB, files already in memory, other
@@ -48,3 +50,18 @@ smaller, from scratch in milliseconds: `tu` 1.14.0 641, twin with plain threads 
 idle the processor is and collects both cases; use its numbers, not the first table's, for any claim.
 
 `tu` 1.14.0 can do far more than the port; its other sources, its history and its quota checks were switched off.
+
+## The second round, 28 December 2026
+
+Two thirds of the time turned out to be macOS, not either language: 34% opening files, 32% copying their bytes. So the design changed again.
+
+- **Opening is nearly serial in macOS.** 19,609 opens take 0.2 to 0.25 s whether 4 or 10 threads ask, and 10 threads burn twice the
+  processor time. A few workers now take the small files while the others scan the big ones.
+- **An unchanged folder isn't listed again.** Its own time moves when a file is added, removed or renamed. The known logs are checked one by one.
+- **Time zones are looked up once a day of log time.** `localtime_r` answers one thread at a time; adding up went from 31 to 6 ms.
+- **Nested values are skipped 64 bytes at a time,** with simdjson's arithmetic for quotes and backslashes.
+
+Two faults were found on the way and fixed: a log rewritten instead of added to was counted wrongly from the cache (`tu` 1.14.0 has this
+too, when the new text is longer), and a line cut right after `"usage":` stopped the program.
+
+`rust-twin/` still has the design of commit bd0eeb7. Compare it with that commit's Blood (`blood, same design` in `rounds.py`), not with the final one.

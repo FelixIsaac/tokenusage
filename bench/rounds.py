@@ -1,12 +1,12 @@
 # Races in single rounds and sorts them by how idle the Mac was just before and just after each one.
 # rounds.py collect: until there are 30 quiet and 30 busy rounds, or 5 hours have passed.
-# rounds.py show: the summary so far. Every round is kept in $TU_BENCH/out/rounds.jsonl.
+# rounds.py show: the summary so far. Every round is kept in $TU_BENCH/out/rounds2.jsonl.
 import json,os,random,re,resource,statistics as st,subprocess,sys,time
-B=os.environ['TU_BENCH']; F=B+'/out/rounds.jsonl'; E=dict(os.environ,HOME=B+'/home')
+B=os.environ['TU_BENCH']; F=B+'/out/rounds2.jsonl'; E=dict(os.environ,HOME=B+'/home')
 BREW=['/opt/homebrew/bin/tu','daily','--only','claude','--json','--no-history-db','--no-history-overrides','--no-antigravity','--offline']
-P=dict(E,TWIN_PLAIN_THREADS='1'); T,L=B+'/tu-twin',B+'/tu-blood'
-V={'scratch rust tu 1.14.0':(BREW+['--no-incremental-cache'],E),'scratch twin, plain threads':([T,'--no-cache'],P),'scratch twin':([T,'--no-cache'],E),'scratch blood per file':([L,'--json','--no-cache','--stat-each'],E),
- 'cached  rust tu 1.14.0':(BREW,E),'cached  twin, plain threads':([T],P),'cached  twin':([T],E),'cached  blood per file':([L,'--json','--stat-each'],E)}
+P=dict(E,TWIN_PLAIN_THREADS='1'); T,L,N=B+'/tu-twin',B+'/tu-blood',B+'/tu-final'
+V={'scratch rust tu 1.14.0':(BREW+['--no-incremental-cache'],E),'scratch twin, plain threads':([T,'--no-cache'],P),'scratch twin':([T,'--no-cache'],E),'scratch blood, same design':([L,'--json','--no-cache','--stat-each'],E),'scratch blood, final':([N,'--json','--no-cache'],E),
+ 'cached  rust tu 1.14.0':(BREW,E),'cached  twin, plain threads':([T],P),'cached  twin':([T],E),'cached  blood, same design':([L,'--json','--stat-each'],E),'cached  blood, final':([N,'--json'],E)}
 def idle():
     o=subprocess.run(['top','-l','2','-s','1','-n','0'],capture_output=True,text=True).stdout
     return float(re.findall(r'([\d.]+)% idle',o)[-1])

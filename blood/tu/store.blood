@@ -8,8 +8,8 @@
 /// an unchanged folder isn't listed again and its known logs are checked one by one on all cores.
 namespace tu
 
-priv const MAGIC: u32 = 0x3342_5554u32
-priv const DIR_MAGIC: u32 = 0x4542_5554u32
+priv const MAGIC: u32 = 0x3442_5554u32
+priv const DIR_MAGIC: u32 = 0x4642_5554u32
 priv const HEAD: u64 = 72u64
 /// How many bytes before the place a log was read up to are kept as a fingerprint.
 priv const TAIL: u64 = 256u64
@@ -101,7 +101,7 @@ fn load_event(d: [u8], i: u64) -> Ev {
     }
 }
 
-priv fn write_entry(job: Job, read_to: u64, tail: u64, mark: u64, names: Names, evs: Vec<Ev>) -> std.bytes.Bytes {
+priv fn write_entry(job: Job, read_to: u64, tail: u64, mark: u64, firm: u64, names: Names, evs: Vec<Ev>) -> std.bytes.Bytes {
     let path: [u8] = job.path.view_of()
     let size: u64 = HEAD + path.len + evs.len() * EV_BYTES
     for i: u64 in 0..names.list.len() { size = size + 2u64 + names.list[i].len() }
@@ -114,7 +114,8 @@ priv fn write_entry(job: Job, read_to: u64, tail: u64, mark: u64, names: Names, 
     b.push_u32_le(evs.len().to_u32())
     b.push_u16_le(names.list.len().to_u16())
     b.push_u16_le(path.len.to_u16())
-    b.push_u64_le(tail)
+    b.push_u32_le(tail.to_u32())
+    b.push_u32_le(firm.to_u32())
     b.push_u64_le(mark)
     b.push_u64_le(path_hash(path))
     b.push_u64_le(folder_hash(path))
@@ -165,7 +166,7 @@ priv fn write_folder(f: Folder) -> std.bytes.Bytes {
 /// instead of added to doesn't, and has to be read from the start.
 priv fn same_tail(fd: std.os.Fd, cache: [u8], old: u64, mut buf: Vec<u8>) -> bool needs { std.os.Libc } {
     let read_to: u64 = std.bytes.load_u64_le(cache, old + 24u64)
-    let tail: u64 = std.bytes.load_u64_le(cache, old + 40u64)
+    let tail: u64 = std.bytes.load_u32_le(cache, old + 40u64).to_u64()
     if tail > read_to || tail > TAIL { return false }
     if tail == 0u64 { return true }
     let got: u64 = try { fd.pread(mut buf.slice_mut(0u64, tail), read_to - tail)? } catch { std.os.Errno { .. } => return false }
@@ -187,13 +188,15 @@ fn read_log(cache: [u8], job: Job, mut buf: Vec<u8>) -> Option<std.bytes.Bytes> 
     let from: u64 = 0u64
     let tail: u64 = 0u64
     let mark: u64 = 0u64
+    let firm: u64 = 0u64
     let seen: Map<u64, u32> = Map.with_capacity<u64, u32>(if grown { entry_count(cache, job.old) } else { 0u64 })
     if grown {
         from = std.bytes.load_u64_le(cache, job.old + 24u64)
-        tail = std.bytes.load_u64_le(cache, job.old + 40u64)
+        tail = std.bytes.load_u32_le(cache, job.old + 40u64).to_u64()
         mark = std.bytes.load_u64_le(cache, job.old + 48u64)
         let i: u64 = entry_names(cache, job.old, mut names)
-        for k: u64 in 0..entry_count(cache, job.old) {
+        // What came from an unfinished last line is left behind: that line is read again.
+        for k: u64 in 0..std.bytes.load_u32_le(cache, job.old + 44u64).to_u64() {
             let ev: Ev = load_event(cache, i + k * EV_BYTES)
             if (ev.flags & HAS_HASH) != 0u8 { seen.insert(ev.hash, k.to_u32()) }
             evs.push(ev)
@@ -213,7 +216,12 @@ fn read_log(cache: [u8], job: Job, mut buf: Vec<u8>) -> Option<std.bytes.Bytes> 
         let have: u64 = kept + got
         if got == 0u64 {
             // A last line without its newline counts now and is read again once it is finished.
-            if have > 0u64 && have <= LONGEST_LINE { read_claude_text(buf.view_of()[0u64..have], 0u64, mut names, mut seen, mut evs) }
+            // It is kept apart, unmerged, because more text may still turn it into something else.
+            let late: Vec<Ev> = []
+            let own: Map<u64, u32> = Map.new<u64, u32>()
+            if have > 0u64 && have <= LONGEST_LINE { read_claude_text(buf.view_of()[0u64..have], 0u64, mut names, mut own, mut late) }
+            firm = evs.len()
+            evs.append_move(move late)
             break
         }
         let last: Option<u64> = std.bytes.rfind_byte(buf.view_of()[0u64..have], 10u8)
@@ -235,7 +243,7 @@ fn read_log(cache: [u8], job: Job, mut buf: Vec<u8>) -> Option<std.bytes.Bytes> 
             },
         }
     }
-    .Some(write_entry(job, done, tail, mark, names, evs))
+    .Some(write_entry(job, done, tail, mark, firm, names, evs))
 }
 
 priv struct Dir { path: std.bytes.Bytes }
