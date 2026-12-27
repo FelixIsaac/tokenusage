@@ -64,7 +64,7 @@ priv fn run(o: Options) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.
     mark(o.timing, "open cache", mut t)
     let found: Found = find_logs("$home/.claude/projects", cache, workers, o.stat_each)
     mark(o.timing, "find and read ${found.files} logs, ${found.fresh.len()} new", mut t)
-    let rows: Vec<Row> = add_up(cache, found, prices, o.period, o.range, 0i64, workers)
+    let rows: Vec<Row> = add_up(cache, found, prices, o.period, o.range, 1i64, workers)
     mark(o.timing, "add up", mut t)
     if o.cache { cache.save(cache_path, found) }
     Cache.close(move cache)
