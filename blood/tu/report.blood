@@ -30,7 +30,7 @@ struct Range { from: i64, to: i64 }
 
 struct Row { key: i64, total: Sum, models: Vec<(str, Sum)> }
 
-priv struct Deal { shards: Vec<Vec<Ev>>, names: Names }
+priv struct Deal { shards: Vec<Vec<Ev>>, names: Names, first: i64, last: i64 }
 
 priv fn Deal.take(mut deal: Deal, d: [u8], at: u64, mut local: Names, mut to: Vec<u16>) {
     let i: u64 = entry_names(d, at, mut local)
@@ -40,6 +40,8 @@ priv fn Deal.take(mut deal: Deal, d: [u8], at: u64, mut local: Names, mut to: Ve
     for k: u64 in 0..entry_count(d, at) {
         let ev: Ev = load_event(d, i + k * EV_BYTES)
         ev.model = to[ev.model.to_u64()]
+        if ev.ts < deal.first { deal.first = ev.ts }
+        if ev.ts > deal.last { deal.last = ev.ts }
         deal.shards[(ev.hash >> 7u64) & mask].push(ev)
     }
 }
@@ -94,6 +96,31 @@ fn Period.start(p: Period, day: i64, week_start: i64) -> i64 {
     }
 }
 
+priv const DAY: i64 = 86_400_000i64
+
+/// Seconds east of UTC at `ts`. The system answers one thread at a time, so it is asked rarely.
+priv fn offset_at(ts: i64) -> i64 needs { std.sys.Clock } {
+    try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: ts * 1_000_000i64 })? } catch { std.sys.IoError { .. } => 0i64 }
+}
+
+/// The offset at the start of every day the logs cover.
+priv struct Zone { day0: i64, days: Vec<i64> }
+
+priv fn Zone.over(first: i64, last: i64) -> Zone needs { std.sys.Clock } {
+    let z: Zone = Zone { day0: std.i64.div_floor(first, DAY), days: [] }
+    if first > last || last / DAY - first / DAY > 40_000i64 { return z }
+    for day: i64 in z.day0..(std.i64.div_floor(last, DAY) + 2i64) { z.days.push(offset_at(day * DAY)) }
+    z
+}
+
+/// A day that starts and ends with the same offset has it throughout; on the few others, ask.
+@inline
+priv fn Zone.at(z: Zone, ts: i64) -> i64 needs { std.sys.Clock } {
+    if z.days.len() == 0u64 { return offset_at(ts) }
+    let i: u64 = (std.i64.div_floor(ts, DAY) - z.day0).to_u64()
+    if z.days[i] == z.days[i + 1u64] { z.days[i] } else { offset_at(ts) }
+}
+
 /// Reads every entry of `found` and adds it up. `zone` gives the local offset in seconds.
 fn add_up(
     cache: Cache, found: Found, prices: Prices, period: Period, range: Range, week_start: i64, workers: u64,
@@ -103,9 +130,11 @@ fn add_up(
     let nh: u64 = found.hits.len()
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let step: u64 = 64u64
+    let room: u64 = d.len / EV_BYTES / (workers * shards)
     let all: u64 = nh + found.fresh.len()
     let deals: Vec<Deal> = std.tasks.run_workers<Deal>(workers, |_w: u64| -> Deal {
-        let deal: Deal = Deal { shards: Vec.from_fn<Vec<Ev>>(shards, |_i: u64| -> Vec<Ev> { [] }), names: Names { list: [] } }
+        let deal: Deal = Deal { shards: [], names: Names { list: [] }, first: std.i64.MAX, last: std.i64.MIN }
+        for _i: u64 in 0..shards { deal.shards.push(Vec.with_capacity<Ev>(room)) }
         let local: Names = Names { list: [] }
         let to: Vec<u16> = []
         loop {
@@ -119,6 +148,14 @@ fn add_up(
         deal
     })
     let _ = std.sync.Atomic.into_inner<u64>(move next)
+
+    let first: i64 = std.i64.MAX
+    let last: i64 = std.i64.MIN
+    for w: u64 in 0..deals.len() {
+        first = std.num.min(first, deals[w].first)
+        last = std.num.max(last, deals[w].last)
+    }
+    let zone: Zone = Zone.over(first, last)
 
     // One numbering of the models for all workers.
     let names: Names = Names { list: [] }
@@ -136,12 +173,9 @@ fn add_up(
         let rates: Vec<Option<view Rate>> = []
         for k: u64 in 0..nm { rates.push(prices.find(names.list[k])) }
         let evs: Vec<Ev> = []
-        // The offset changes at most a few times a year, so ask once per hour of log time.
-        let hour: i64 = -1i64
         // Requests come in runs of the same day and model, so a run is added up before it is looked up.
         let run_key: u64 = BAD
         let run_sum: Sum = Sum.zero()
-        let shift: i64 = 0i64
         loop {
             let s: u64 = turn.fetch_add(1u64, std.sync.Ordering.Relaxed)
             if s >= shards { break }
@@ -156,12 +190,7 @@ fn add_up(
             dedupe(mut evs)
             for k: u64 in 0..evs.len() {
                 let ev: Ev = evs[k]
-                let h: i64 = std.i64.div_floor(ev.ts, 3_600_000i64)
-                if h != hour {
-                    hour = h
-                    shift = try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: ev.ts * 1_000_000i64 })? } catch { std.sys.IoError { .. } => 0i64 }
-                }
-                let day: i64 = std.i64.div_floor(ev.ts + shift * 1000i64, 86_400_000i64)
+                let day: i64 = std.i64.div_floor(ev.ts + zone.at(ev.ts) * 1000i64, DAY)
                 if day < range.from || day > range.to { continue }
                 let cost: f64 = if (ev.flags & HAS_COST) != 0u8 { ev.cost }
                     else { match rates[ev.model.to_u64()] { .Some(r) => r.cost(ev), .None => 0.0f64 } }

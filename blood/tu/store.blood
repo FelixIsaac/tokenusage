@@ -8,9 +8,9 @@
 /// an unchanged folder isn't listed again and its known logs are checked one by one on all cores.
 namespace tu
 
-priv const MAGIC: u32 = 0x3242_5554u32
-priv const DIR_MAGIC: u32 = 0x4442_5554u32
-priv const HEAD: u64 = 56u64
+priv const MAGIC: u32 = 0x3342_5554u32
+priv const DIR_MAGIC: u32 = 0x4542_5554u32
+priv const HEAD: u64 = 72u64
 /// How many bytes before the place a log was read up to are kept as a fingerprint.
 priv const TAIL: u64 = 256u64
 priv const EV_BYTES: u64 = 52u64
@@ -35,7 +35,15 @@ priv struct Part { hits: Vec<u64>, jobs: Vec<Job>, folders: Vec<Folder> }
 /// `folders` does the same for folders.
 linear struct Cache { map: std.ReadMap, index: Map<u64, u64>, folders: Map<u64, u64>, end: u64 }
 
-fn path_hash(p: [u8]) -> u64 { fnv(0xcbf29ce484222325u64, p) }
+fn path_hash(p: [u8]) -> u64 { std.hash.xxh64(p, 0u64) }
+
+/// The hashes of an entry's path and of the folder it is in, kept so that opening the cache
+/// doesn't have to read 20,000 paths.
+@inline
+priv fn entry_hash(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at + 56u64) }
+@inline
+priv fn entry_folder(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at + 64u64) }
+priv fn folder_hash(path: [u8]) -> u64 { path_hash(path[0u64..(std.bytes.rfind_byte(path, 47u8) ?? 0u64)]) }
 
 fn Cache.open(path: str) -> Cache needs { std.sys.Fs } {
     let map: std.ReadMap = try {
@@ -50,8 +58,7 @@ fn Cache.open(path: str) -> Cache needs { std.sys.Fs } {
         // A run that was cut short leaves a partial entry; everything before it is still good.
         let kind: u32 = std.bytes.load_u32_le(d, at)
         if (kind != MAGIC && kind != DIR_MAGIC) || size < HEAD || at + size > d.len { break }
-        if kind == MAGIC { index.insert(path_hash(entry_path(d, at)), at) }
-        else { folders.insert(path_hash(entry_path(d, at)), at) }
+        if kind == MAGIC { index.insert(entry_hash(d, at), at) } else { folders.insert(entry_hash(d, at), at) }
         at = at + size
     }
     Cache { map: move map, index: move index, folders: move folders, end: at }
@@ -109,6 +116,8 @@ priv fn write_entry(job: Job, read_to: u64, tail: u64, mark: u64, names: Names, 
     b.push_u16_le(path.len.to_u16())
     b.push_u64_le(tail)
     b.push_u64_le(mark)
+    b.push_u64_le(path_hash(path))
+    b.push_u64_le(folder_hash(path))
     b.push_bytes(path)
     for i: u64 in 0..names.list.len() {
         b.push_u16_le(names.list[i].len().to_u16())
@@ -145,6 +154,8 @@ priv fn write_folder(f: Folder) -> std.bytes.Bytes {
     b.push_u16_le(0u16)
     b.push_u16_le(path.len.to_u16())
     b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    b.push_u64_le(path_hash(path))
     b.push_u64_le(0u64)
     b.push_bytes(path)
     b
@@ -364,7 +375,7 @@ fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64)
             if state == GONE { continue }
             if path.len + 1u64 == root_len.to_u64() { root_known = true }
             if state == SAME {
-                same.insert(path_hash(path), SAME)
+                same.insert(entry_hash(known, at), SAME)
                 found.same.push(at)
                 continue
             }
@@ -391,9 +402,8 @@ fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64)
             let from: u64 = turn.fetch_add(32u64, std.sync.Ordering.Relaxed)
             if from >= logs.len { break }
             for i: u64 in from..std.num.min(from + 32u64, logs.len) {
+                if !same.contains(entry_folder(known, logs[i])) { continue }
                 let path: [u8] = entry_path(known, logs[i])
-                let .Some(slash) = std.bytes.rfind_byte(path, 47u8) else { continue }
-                if !same.contains(path_hash(path[0u64..slash])) { continue }
                 let .Some(s) = stat_of(top, path) else { continue }
                 if std.bytes.load_u64_le(known, logs[i] + 8u64) == s.0 && std.bytes.load_i64_le(known, logs[i] + 16u64) == s.1 { part.hits.push(logs[i]) }
                 else {

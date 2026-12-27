@@ -51,26 +51,36 @@ priv fn mark(on: bool, what: str, mut since: u64) needs { std.sys.Stdio } {
     since = std.perf.now_ns()
 }
 
-priv fn run(o: Options) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
-    let t: u64 = std.perf.now_ns()
-    let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
-    let caches: str = "$home/Library/Caches/tokenusage"
-    let cache_path: str = "$caches/parse-cache-blood-v2.bin"
-    let workers: u64 = if o.workers > 0u64 { o.workers } else { std.tasks.Tasks.width() }
-
+priv fn load_prices(caches: str) -> Prices needs { std.sys.Fs } {
     let prices: Prices = Prices.new()
     for name: str in ["openrouter-pricing-v1.json", "litellm-pricing-v1.json"] {
         let list: Vec<u8> = try { std.sys.Fs.read("$caches/$name")? } catch { std.sys.IoError { .. } => [] }
         prices.add_list(list.view_of())
     }
-    mark(o.timing, "prices", mut t)
+    prices
+}
+
+priv fn run(o: Options) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+    let t: u64 = std.perf.now_ns()
+    let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
+    let caches: str = "$home/Library/Caches/tokenusage"
+    let cache_path: str = "$caches/parse-cache-blood-v3.bin"
+    let workers: u64 = if o.workers > 0u64 { o.workers } else { std.tasks.Tasks.width() }
+
     let cache: Cache = Cache.open(if o.cache { cache_path.clone() } else { "" })
     mark(o.timing, "open cache", mut t)
-    let found: Found = find_logs("$home/.claude/projects", cache, workers, o.stat_each, o.small)
-    mark(o.timing, "find and read ${found.files} logs, ${found.fresh.len()} new", mut t)
-    let rows: Vec<Row> = add_up(cache, found, prices, o.period, o.range, 1i64, workers)
-    mark(o.timing, "add up", mut t)
-    if o.cache { cache.save(cache_path, found) }
+    let rows: Vec<Row> = scope {
+        // Nobody needs the prices until the logs are read.
+        let list = fork { load_prices(caches) }
+        let found: Found = find_logs("$home/.claude/projects", cache, workers, o.stat_each, o.small)
+        mark(o.timing, "find and read ${found.files} logs, ${found.fresh.len()} new", mut t)
+        let prices: Prices = std.tasks.Task.join_ok(move list)
+        mark(o.timing, "wait for prices", mut t)
+        let rows: Vec<Row> = add_up(cache, found, prices, o.period, o.range, 1i64, workers)
+        mark(o.timing, "add up", mut t)
+        if o.cache { cache.save(cache_path, found) }
+        rows
+    }
     Cache.close(move cache)
     mark(o.timing, "save cache", mut t)
     let text: str = to_json(rows, o.period)

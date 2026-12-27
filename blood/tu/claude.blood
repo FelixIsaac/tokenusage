@@ -272,9 +272,9 @@ fn read_claude_line(d: [u8], mut names: Names, mut out: Vec<Ev>) {
     let base: u64 = 0xcbf29ce484222325u64
     let hashed: bool = (id is .Some(_)) || (rq is .Some(_))
     if hashed {
-        if id is .Some(s) { base = fnv(base, d[s.a..s.b]) }
-        base = fnv(base, b":")
-        if rq is .Some(s) { base = fnv(base, d[s.a..s.b]) }
+        if id is .Some(s) { base = std.hash.xxh64(d[s.a..s.b], base) }
+        base = base ^ 0x3au64
+        if rq is .Some(s) { base = std.hash.xxh64(d[s.a..s.b], base) }
         ev.hash = base
         ev.flags = ev.flags | HAS_HASH
     }
