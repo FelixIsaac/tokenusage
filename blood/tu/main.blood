@@ -55,7 +55,7 @@ priv fn run(o: Options) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.
     let t: u64 = std.perf.now_ns()
     let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
     let caches: str = "$home/Library/Caches/tokenusage"
-    let cache_path: str = "$caches/parse-cache-blood-v1.bin"
+    let cache_path: str = "$caches/parse-cache-blood-v2.bin"
     let workers: u64 = if o.workers > 0u64 { o.workers } else { std.tasks.Tasks.width() }
 
     let prices: Prices = Prices.new()

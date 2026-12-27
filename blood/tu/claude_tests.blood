@@ -1,0 +1,17 @@
+namespace tu
+
+test "a line cut anywhere is read without a crash and counts nothing" {
+    let line: str = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","costUSD":1.5,"requestId":"r1","message":{"id":"m1","model":"claude-opus-4-5","content":[{"type":"text","text":"a \"usage\" b"}],"usage":{"input_tokens":3,"cache_creation":{"ephemeral_1h_input_tokens":2},"iterations":[{"type":"advisor_message","model":"x","input_tokens":1}],"output_tokens":7}},"usage":{}}"#
+    let d: [u8] = line
+    for n: u64 in 0..d.len {
+        let names: Names = Names { list: [] }
+        let out: Vec<Ev> = []
+        read_claude_line(d[0u64..n], mut names, mut out)
+        assert out.len() == 0u64
+    }
+    let names: Names = Names { list: [] }
+    let out: Vec<Ev> = []
+    read_claude_line(d, mut names, mut out)
+    assert out.len() == 2u64
+    assert out[0u64].out == 7u32 && out[1u64].inp == 1u32
+}

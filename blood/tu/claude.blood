@@ -180,7 +180,7 @@ priv fn read_message(d: [u8], at: u64, mut m: Message) -> u64 {
         let v: u64 = o.i
         if is_word(d, k, b"id") { m.id = string_at(d, v) }
         else if is_word(d, k, b"model") { m.model = string_at(d, v) }
-        else if is_word(d, k, b"usage") { if d[v] == 123u8 { m.usage = v } }
+        else if is_word(d, k, b"usage") { if v < d.len && d[v] == 123u8 { m.usage = v } }
         else if is_word(d, k, b"timestamp") { m.ts = time_at(d, v) }
         else if is_word(d, k, b"created_at") { m.made = time_at(d, v) }
         else if is_word(d, k, b"metadata") { m.meta = string_in(d, v, b"model") }
@@ -221,7 +221,7 @@ fn read_claude_line(d: [u8], mut names: Names, mut out: Vec<Ev>) {
             else if is_word(d, k, b"request_id") { req2 = string_at(d, v) }
             else if is_word(d, k, b"model") { model = string_at(d, v) }
             else if is_word(d, k, b"payload") { payload = string_in(d, v, b"model") }
-            else if is_word(d, k, b"usage") { if d[v] == 123u8 { usage_at = v } }
+            else if is_word(d, k, b"usage") { if v < d.len && d[v] == 123u8 { usage_at = v } }
             else if is_word(d, k, b"costUSD") {
                 let e: u64 = skip_value(d, v)
                 if e != BAD && d[v] != 110u8 {
