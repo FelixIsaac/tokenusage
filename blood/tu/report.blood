@@ -44,6 +44,12 @@ priv fn Deal.take(mut deal: Deal, d: [u8], at: u64, mut local: Names, mut to: Ve
     }
 }
 
+priv fn put_run(mut to: Map<u64, Sum>, key: u64, run: Sum) {
+    let sum: Sum = to.lookup(key) ?? Sum.zero()
+    sum.add(run)
+    to.insert(key, sum)
+}
+
 priv const NONE: u32 = 0xffff_ffffu32
 
 /// Merges repeats of a request in place, keeping the earliest time.
@@ -132,6 +138,9 @@ fn add_up(
         let evs: Vec<Ev> = []
         // The offset changes at most a few times a year, so ask once per hour of log time.
         let hour: i64 = -1i64
+        // Requests come in runs of the same day and model, so a run is added up before it is looked up.
+        let run_key: u64 = BAD
+        let run_sum: Sum = Sum.zero()
         let shift: i64 = 0i64
         loop {
             let s: u64 = turn.fetch_add(1u64, std.sync.Ordering.Relaxed)
@@ -161,11 +170,15 @@ fn add_up(
                     cost: std.f64.round(cost * 1000000000000.0f64).to_i64(),
                 }
                 let key: u64 = (day + 1_000_000i64).to_u64() * 65536u64 + ev.model.to_u64()
-                let sum: Sum = out.lookup(key) ?? Sum.zero()
-                sum.add(one)
-                out.insert(key, sum)
+                if key != run_key {
+                    if run_key != BAD { put_run(mut out, run_key, run_sum) }
+                    run_key = key
+                    run_sum = Sum.zero()
+                }
+                run_sum.add(one)
             }
         }
+        if run_key != BAD { put_run(mut out, run_key, run_sum) }
         out
     })
     let _ = std.sync.Atomic.into_inner<u64>(move turn)

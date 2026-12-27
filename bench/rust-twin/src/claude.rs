@@ -277,8 +277,7 @@ pub fn read_claude_text(d: &[u8], usage: &Finder, names: &mut Names, seen: &mut 
     while i < d.len() {
         let Some(h) = usage.find(&d[i..]) else { break };
         let hit = i + h;
-        let mut start = hit;
-        while start > i && d[start - 1] != b'\n' { start -= 1 }
+        let start = memchr::memrchr(b'\n', &d[i..hit]).map_or(i, |nl| i + nl + 1);
         let end = find_byte(d, hit, b'\n');
         fresh.clear();
         read_claude_line(&d[start..end], names, &mut fresh);

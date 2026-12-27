@@ -327,8 +327,7 @@ fn read_claude_text(d: [u8], from: u64, mut names: Names, mut seen: Map<u64, u32
         // Most of a log is tool output, so jump straight to the next line that mentions usage.
         let hit: u64 = std.bytes.find(d, i, d.len, b"\"usage\"")
         if hit >= d.len { break }
-        let start: u64 = hit
-        while start > i && d[start - 1u64] != 10u8 { start = start - 1u64 }
+        let start: u64 = match std.bytes.rfind_byte(d[i..hit], 10u8) { .Some(nl) => i + nl + 1u64, .None => i }
         let end: u64 = std.bytes.find_byte(d, hit, d.len, 10u8)
         fresh.clear()
         read_claude_line(d[start..end], mut names, mut fresh)

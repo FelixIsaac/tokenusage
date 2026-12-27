@@ -113,6 +113,8 @@ fn main() {
         let rates: Vec<_> = names.list.iter().map(|n| prices.find(n)).collect();
         let mut evs: Vec<Ev> = Vec::new();
         let (mut hour, mut shift) = (-1i64, 0i64);
+        // Requests come in runs of the same day and model, so a run is added up before it is looked up.
+        let mut run: Option<(u64, Sum)> = None;
         loop {
             let s = turn.fetch_add(1, Relaxed);
             if s >= SHARDS { break }
@@ -126,11 +128,17 @@ fn main() {
                 if h != hour { hour = h; shift = zone_offset(ev.ts.div_euclid(1000)) }
                 let day = (ev.ts + shift * 1000).div_euclid(86_400_000);
                 let cost = if ev.flags & HAS_COST != 0 { ev.cost } else { rates[ev.model as usize].map_or(0.0, |r| r.cost(ev)) };
-                out.entry((day + 1_000_000) as u64 * 65536 + ev.model as u64).or_default().add(&Sum {
+                let one = Sum {
                     inp: ev.inp as u64, cw: ev.cw as u64, cr: ev.cr as u64, out: ev.out as u64, rs: ev.rs as u64, cost: (cost * 1e12).round() as i64,
-                });
+                };
+                let key = (day + 1_000_000) as u64 * 65536 + ev.model as u64;
+                match &mut run {
+                    Some((k, sum)) if *k == key => sum.add(&one),
+                    _ => if let Some((k, sum)) = run.replace((key, one)) { out.entry(k).or_default().add(&sum) },
+                }
             }
         }
+        if let Some((k, sum)) = run { out.entry(k).or_default().add(&sum) }
         out
     });
     let mut whole: HashMap<u64, Sum> = HashMap::new();

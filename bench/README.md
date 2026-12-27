@@ -30,4 +30,16 @@ Those runs used Blood's plain release build and a twin without overflow checks. 
 twin now has them too, and Blood is built with `--lto thin` like the twin. Neither changed much: the checks cost the twin about 4% more
 instructions, and link-time optimisation saves Blood 3% (thin) to 5% (full).
 
+A review of the Blood code later the same day led to three changes, tried one at a time and counted in billions of instructions
+(from scratch, medians of 5):
+
+| | Blood | Rust twin |
+|---|---:|---:|
+| Before | 20.7 | 22.0 |
+| Find the start of a line with one SIMD search instead of byte by byte | 16.4 | |
+| Move new entries instead of copying them, add up runs of one day and model | 15.7 | 15.3 |
+| No overflow checks in the scanner: no gain, so they stay | 15.6 | |
+
+The times in the first table are from before these changes.
+
 `tu` 1.14.0 can do far more than the port; its other sources, its history and its quota checks were switched off.

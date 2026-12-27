@@ -280,7 +280,8 @@ fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool) -> Found ne
         loop {
             let i: u64 = next.fetch_add(1u64, std.sync.Ordering.Relaxed)
             if i >= jobs.len() { break }
-            if read_log(known, jobs[i], mut buf) is .Some(entry) { out.push(entry.clone()) }
+            let entry: Option<std.bytes.Bytes> = read_log(known, jobs[i], mut buf)
+            if move entry is .Some(e) { out.push(move e) }
         }
         out
     })
