@@ -26,4 +26,8 @@ programs running (load about 42). Median milliseconds, best in brackets.
 | Rust twin | 961 (663) | 179 (103) |
 | Rust twin without the thread priority Blood asks macOS for | 1338 (846) | 185 (106) |
 
+Those runs used Blood's plain release build and a twin without overflow checks. Blood keeps the checks in release builds, so the
+twin now has them too, and Blood is built with `--lto thin` like the twin. Neither changed much: the checks cost the twin about 4% more
+instructions, and link-time optimisation saves Blood 3% (thin) to 5% (full).
+
 `tu` 1.14.0 can do far more than the port; its other sources, its history and its quota checks were switched off.

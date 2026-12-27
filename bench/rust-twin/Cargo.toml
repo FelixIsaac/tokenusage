@@ -12,5 +12,6 @@ memchr = "2.8"
 
 [profile.release]
 lto = "thin"
+overflow-checks = true # Blood keeps them in release builds, so its twin does too
 
 [workspace]
