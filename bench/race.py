@@ -1,7 +1,7 @@
 # The three-way race: wall time (best and median) and involuntary context switches, taking turns in random order.
 import os,random,resource,statistics as st,subprocess,sys,time
 B=os.environ['TU_BENCH']; E=dict(os.environ,HOME=B+'/home')
-RF=['--only','claude','--json','--no-history-db','--no-history-overrides','--no-antigravity']; BREW='/opt/homebrew/bin/tu'
+RF=['--only','claude','--json','--no-history-db','--no-history-overrides','--no-antigravity','--offline']; BREW='/opt/homebrew/bin/tu'
 P=dict(E,TWIN_PLAIN_THREADS='1')
 V={'scratch rust tu 1.14.0':([BREW,'daily',*RF,'--no-incremental-cache'],E),'scratch twin, plain threads':([B+'/tu-twin','--no-cache'],P),
  'scratch twin':([B+'/tu-twin','--no-cache'],E),'scratch blood per file':([B+'/tu-blood','--json','--no-cache','--stat-each'],E),'scratch blood':([B+'/tu-blood','--json','--no-cache'],E),
