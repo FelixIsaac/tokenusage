@@ -1,7 +1,7 @@
 # Random changes to a small tree of logs. After every batch, a run with the cache must equal a run without it.
 # torture.py BATCHES SEED. Also puts folder times back, locks folders and cuts saves short. TU_EXE is the program to test.
 import itertools,json,os,random,shutil,subprocess,sys,tempfile
-B=os.environ['TU_BENCH']; EXE=os.environ.get('TU_EXE',B+'/tu-blood'); random.seed(int(sys.argv[2]) if len(sys.argv)>2 else 5); n=itertools.count(1)
+B=os.environ['TU_BENCH']; EXE=os.environ.get('TU_EXE',B+'/tu-final'); random.seed(int(sys.argv[2]) if len(sys.argv)>2 else 5); n=itertools.count(1)
 def line(day=None):
     i=next(n); return json.dumps({'type':'assistant','timestamp':f'2026-12-{day or random.randint(1,27):02}T10:00:00Z','requestId':f'r{i}','message':{'id':f'm{i}','model':random.choice(['claude-sonnet-4-5','claude-opus-4-5']),'usage':{'input_tokens':i%97+1,'output_tokens':random.randint(1,900)}}})+'\n'
 def text(k): return ''.join(line() for _ in range(k))
