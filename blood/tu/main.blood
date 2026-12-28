@@ -2,7 +2,7 @@
 namespace tu
 
 priv struct Options {
-    period: Period = Period.Daily, json: bool = false, cache: bool = true, timing: bool = false, stat_each: bool = false, small: u64 = 5u64,
+    period: Period = Period.Daily, json: bool = false, cache: bool = true, timing: bool = false, stat_each: bool = false, small: u64 = 5u64, settle: i64 = 1_000_000_000i64,
     range: Range = Range { from: -1_000_000i64, to: 1_000_000i64 }, workers: u64 = 0u64,
 }
 
@@ -30,6 +30,11 @@ priv fn read_options(args: Vec<str>) -> Options fails { Usage_error } {
         else if a == "--stat-each" { o.stat_each = true }
         else if a == "--since" || a == "-s" { o.range.from = day_of(value)?; i = i + 1u64 }
         else if a == "--until" || a == "-u" { o.range.to = day_of(value)?; i = i + 1u64 }
+        else if a == "--settle" {
+            // For tests: how many nanoseconds a folder has to be left alone to count as unchanged.
+            o.settle = std.num.parse_i64(value) ?? 1_000_000_000i64
+            i = i + 1u64
+        }
         else if a == "--small" {
             o.small = std.num.parse_u64(value) ?? 5u64
             i = i + 1u64
@@ -64,7 +69,7 @@ priv fn run(o: Options) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.
     let t: u64 = std.perf.now_ns()
     let home: str = std.sys.Env.var_non_empty("HOME") ?? "/"
     let caches: str = "$home/Library/Caches/tokenusage"
-    let cache_path: str = "$caches/parse-cache-blood-v4.bin"
+    let cache_path: str = "$caches/parse-cache-blood-v5.bin"
     let workers: u64 = if o.workers > 0u64 { o.workers } else { std.tasks.Tasks.width() }
 
     let cache: Cache = Cache.open(if o.cache { cache_path.clone() } else { "" })
@@ -72,7 +77,7 @@ priv fn run(o: Options) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.
     let rows: Vec<Row> = scope {
         // Nobody needs the prices until the logs are read.
         let list = fork { load_prices(caches) }
-        let found: Found = find_logs("$home/.claude/projects", cache, workers, o.stat_each, o.small)
+        let found: Found = find_logs("$home/.claude/projects", cache, workers, o.stat_each, o.small, o.settle)
         mark(o.timing, "find and read ${found.files} logs, ${found.fresh.len()} new", mut t)
         let prices: Prices = std.tasks.Task.join_ok(move list)
         mark(o.timing, "wait for prices", mut t)

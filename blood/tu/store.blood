@@ -4,12 +4,14 @@
 /// new entry at the end and its old one is dead; the file is rewritten when a third of it is dead.
 ///
 /// Folders are listed with sizes and times in the same system call. The cache also remembers when
-/// each folder last changed: that moves only when something in it is added, removed or renamed, so
+/// each folder last changed: that moves whenever something in it is added, removed or renamed, so
 /// an unchanged folder isn't listed again and its known logs are checked one by one on all cores.
+/// It is the inode's change time (ctime), not the modification time, because the system alone sets
+/// it: `rsync -a` and `touch` can put a modification time back and hide a new log.
 namespace tu
 
-priv const MAGIC: u32 = 0x3442_5554u32
-priv const DIR_MAGIC: u32 = 0x4642_5554u32
+priv const MAGIC: u32 = 0x3542_5554u32
+priv const DIR_MAGIC: u32 = 0x4742_5554u32
 priv const HEAD: u64 = 72u64
 /// How many bytes before the place a log was read up to are kept as a fingerprint.
 priv const TAIL: u64 = 256u64
@@ -26,7 +28,7 @@ priv const SKIP_DIRS: [str; 15] = [
 struct Job { path: std.bytes.Bytes, size: u64, mtime: i64, old: u64 }
 
 /// A folder and when it last changed; 0 when it has to be listed next time whatever its time says.
-struct Folder { path: std.bytes.Bytes, mtime: i64 }
+struct Folder { path: std.bytes.Bytes, changed: i64 }
 
 /// What one worker found: entries still good as they are, and logs to read.
 priv struct Part { hits: Vec<u64>, jobs: Vec<Job>, folders: Vec<Folder> }
@@ -149,7 +151,7 @@ priv fn write_folder(f: Folder) -> std.bytes.Bytes {
     b.push_u32_le(DIR_MAGIC)
     b.push_u32_le((HEAD + path.len).to_u32())
     b.push_u64_le(0u64)
-    b.push_u64_le(f.mtime.to_u64())
+    b.push_u64_le(f.changed.to_u64())
     b.push_u64_le(0u64)
     b.push_u32_le(0u32)
     b.push_u16_le(0u16)
@@ -265,6 +267,13 @@ priv fn stat_of(dir: std.os.DirFd, path: [u8]) -> Option<(u64, i64)> needs { std
     .Some((std.sys.stat_size(s).to_u64(), t.sec * 1_000_000_000i64 + t.nsec))
 }
 
+/// When a folder last changed, or `.None` when it isn't there.
+priv fn folder_changed(dir: std.os.DirFd, path: [u8]) -> Option<i64> needs { std.os.Libc } {
+    let s: std.sys.CStat = try { dir.fstatat_bytes(path, 0i32)? } catch { std.os.Errno { .. } => return .None }
+    let t: std.os.Timespec = std.sys.stat_ctime(s)
+    .Some(t.sec * 1_000_000_000i64 + t.nsec)
+}
+
 /// Files a log under the ones that are still good or the ones to read.
 priv fn Part.sort_in(mut p: Part, known: [u8], move path: std.bytes.Bytes, size: u64, mtime: i64, old: u64) {
     if old != BAD && std.bytes.load_u64_le(known, old + 8u64) == size && std.bytes.load_i64_le(known, old + 16u64) == mtime { p.hits.push(old) }
@@ -272,7 +281,7 @@ priv fn Part.sort_in(mut p: Part, known: [u8], move path: std.bytes.Bytes, size:
 }
 
 /// Lists folders from the pool until none are left.
-priv fn walk_some(root: std.os.DirFd, root_len: u32, pool: Pool, cache: Cache, stat_each: bool, now: i64) -> Part
+priv fn walk_some(root: std.os.DirFd, root_len: u32, pool: Pool, cache: Cache, stat_each: bool, now: i64, settle: i64) -> Part
     needs { std.os.Libc, walk.DarwinBulkSys } {
     let known: [u8] = cache.map.view_of()
     let part: Part = Part { hits: [], jobs: [], folders: [] }
@@ -284,19 +293,19 @@ priv fn walk_some(root: std.os.DirFd, root_len: u32, pool: Pool, cache: Cache, s
     }
     loop {
         let dir: Dir = try { pool.ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+        // Stays 0, so that it is listed again next time, unless all of it was seen.
+        let whole: i64 = 0i64
         let opened: Option<std.os.DirFd> = try { Option.Some(walk.open_dir_under(root, dir.path, root_len)?) }
             catch { std.os.Errno { .. } => Option.None }
         if move opened is .Some(fd) {
             defer std.os.DirFd.close_quiet(move fd)
             // Its time from before the listing, so that a log added meanwhile is found next time.
-            let changed: i64 = match stat_of(fd, b".") { .Some(s) => s.1, .None => 0i64 }
+            let changed: i64 = folder_changed(fd, b".") ?? 0i64
             let listed: bool = try { let _ = walk.list_dir_raw(fd, cfg, |leaf: [u8]| -> bool { is_log(leaf) }, mut raw, mut names, mut items)?; true }
                 catch { std.os.Errno { .. } => false }
             if listed {
-                let bare: std.bytes.Bytes = dir.path.clone()
-                bare.truncate(bare.len() - 1u64)
                 // A folder that changed this very second could change again within the same tick.
-                part.folders.push(Folder { path: move bare, mtime: if now - changed > 1_000_000_000i64 { changed } else { 0i64 } })
+                if now - changed > settle { whole = changed }
                 for i: u64 in 0..items.len() {
                     let it: walk.RawDirItem = items[i]
                     let leaf: [u8] = names.view_range(it.off.to_u64(), it.off.to_u64() + it.len.to_u64())
@@ -328,6 +337,9 @@ priv fn walk_some(root: std.os.DirFd, root_len: u32, pool: Pool, cache: Cache, s
                 }
             }
         }
+        let bare: std.bytes.Bytes = dir.path.clone()
+        bare.truncate(bare.len() - 1u64)
+        part.folders.push(Folder { path: move bare, changed: whole })
         if pool.live.fetch_sub(1u64, std.sync.Ordering.AcqRel) == 1u64 { pool.ch.close() }
     }
     part
@@ -342,7 +354,7 @@ struct Found { hits: Vec<u64>, fresh: Vec<std.bytes.Bytes>, folders: Vec<Folder>
 
 /// Finds the logs under `root` and reads the ones that are new or changed. `stat_each` asks for
 /// every size on its own instead of with the listing; it is there to measure what that costs.
-fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64) -> Found needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
+fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64, settle: i64) -> Found needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.tasks.Tasks, walk.DarwinBulkSys } {
     let found: Found = Found { hits: [], fresh: [], folders: [], same: [], files: 0u64 }
     let top: std.os.DirFd = try { std.os.DirFd.open_path_bytes(root, true)? } catch { std.os.Errno { .. } => return found }
     defer std.os.DirFd.close_quiet(move top)
@@ -363,8 +375,8 @@ fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64)
             let i: u64 = step.fetch_add(1u64, std.sync.Ordering.Relaxed)
             if i >= dirs.len { break }
             let was: i64 = std.bytes.load_i64_le(known, dirs[i] + 16u64)
-            out.push((dirs[i], match stat_of(top, entry_path(known, dirs[i])) {
-                .Some(s) => if was != 0i64 && s.1 == was { SAME } else { CHANGED },
+            out.push((dirs[i], match folder_changed(top, entry_path(known, dirs[i])) {
+                .Some(t) => if was != 0i64 && t == was { SAME } else { CHANGED },
                 .None => GONE,
             }))
         }
@@ -405,7 +417,7 @@ fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64)
     let logs: [u64] = cache.index.values_view()
     let turn: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
     let parts: Vec<Part> = std.tasks.run_workers<Part>(workers, |_w: u64| -> Part {
-        let part: Part = if waiting > 0u64 { walk_some(top, root_len, pool, cache, stat_each, now) } else { Part { hits: [], jobs: [], folders: [] } }
+        let part: Part = if waiting > 0u64 { walk_some(top, root_len, pool, cache, stat_each, now, settle) } else { Part { hits: [], jobs: [], folders: [] } }
         loop {
             let from: u64 = turn.fetch_add(32u64, std.sync.Ordering.Relaxed)
             if from >= logs.len { break }
@@ -459,7 +471,7 @@ fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64)
                 // It couldn't be read: have its folder listed again next time.
                 let up: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slash)
                 up.push_bytes(jobs[i].path.view_of()[0u64..slash])
-                out.push(write_folder(Folder { path: move up, mtime: 0i64 }))
+                out.push(write_folder(Folder { path: move up, changed: 0i64 }))
             }
         }
         out
@@ -471,6 +483,8 @@ fn find_logs(root: str, cache: Cache, workers: u64, stat_each: bool, small: u64)
     found
 }
 
+priv fn is_mark(entry: [u8]) -> bool { std.bytes.load_u32_le(entry, 0u64) == DIR_MAGIC }
+
 /// Puts new entries on disk. Without them the next run only has more to read, so a failed write
 /// is not reported.
 fn Cache.save(cache: Cache, path: str, found: Found) needs { std.sys.Fs } {
@@ -480,8 +494,13 @@ fn Cache.save(cache: Cache, path: str, found: Found) needs { std.sys.Fs } {
     for i: u64 in 0..found.same.len() { live = live + std.bytes.load_u32_le(d, found.same[i] + 4u64).to_u64() }
     for i: u64 in 0..found.hits.len() { live = live + std.bytes.load_u32_le(d, found.hits[i] + 4u64).to_u64() }
     let added: std.bytes.Bytes = std.bytes.Bytes.new()
-    for i: u64 in 0..found.folders.len() { added.push_bytes(write_folder(found.folders[i]).view_of()) }
-    for i: u64 in 0..found.fresh.len() { added.push_bytes(found.fresh[i].view_of()) }
+    // A save can be cut short, so nothing is called unchanged before what is in it has been written:
+    // logs first, then folders from the deepest up. Marks to list a folder again come last and win.
+    for i: u64 in 0..found.fresh.len() { if !is_mark(found.fresh[i].view_of()) { added.push_bytes(found.fresh[i].view_of()) } }
+    let order: Vec<u64> = std.Vec.from_fn<u64>(found.folders.len(), |i: u64| -> u64 { i })
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { found.folders[b].path.len().cmp(found.folders[a].path.len()) })
+    for i: u64 in order { added.push_bytes(write_folder(found.folders[i]).view_of()) }
+    for i: u64 in 0..found.fresh.len() { if is_mark(found.fresh[i].view_of()) { added.push_bytes(found.fresh[i].view_of()) } }
     let dead: u64 = cache.end - live
     try {
         if cache.end == 0u64 || cache.end < d.len || dead * 3u64 > cache.end + added.len() {
