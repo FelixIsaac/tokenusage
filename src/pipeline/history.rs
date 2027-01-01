@@ -328,6 +328,30 @@ use crate::ReportPeriod;
 use crate::cli::WeekStart;
 use crate::pipeline::week_start;
 
+fn saved_counts(data: &HistoryOverrideData) -> TokenCounts {
+    TokenCounts {
+        input_tokens: data.input_tokens,
+        cache_creation_input_tokens: data.cache_creation_input_tokens,
+        cache_read_input_tokens: data.cache_read_input_tokens,
+        output_tokens: data.output_tokens,
+        reasoning_output_tokens: 0,
+        total_tokens: data.total_tokens,
+        cost_usd: data.cost_usd,
+    }
+}
+
+/// Keeps the counts of whichever run saw more tokens, all columns together. Taking the highest of
+/// each column would mix runs, and then the columns no longer add up to the total.
+fn keep_larger_run(held: &mut TokenCounts, other: &TokenCounts) {
+    let cost_usd = held.cost_usd.max(other.cost_usd);
+    if other.total_tokens > held.total_tokens {
+        let reasoning = held.reasoning_output_tokens.min(other.output_tokens);
+        *held = other.clone();
+        held.reasoning_output_tokens = held.reasoning_output_tokens.max(reasoning);
+        held.cost_usd = cost_usd;
+    }
+}
+
 /// Merge persisted daily history from SQLite history.db into current report rows.
 pub fn merge_history_db(
     rows: &mut Vec<DailyRow>,
@@ -392,30 +416,9 @@ pub fn merge_history_db_with_map(
                     }
                 }
                 if let Some(row) = rows.iter_mut().find(|r| r.date == date_key) {
-                    if row.totals.total_tokens < data.total_tokens {
-                        row.totals.input_tokens = row.totals.input_tokens.max(data.input_tokens);
-                        row.totals.cache_creation_input_tokens = row
-                            .totals
-                            .cache_creation_input_tokens
-                            .max(data.cache_creation_input_tokens);
-                        row.totals.cache_read_input_tokens = row
-                            .totals
-                            .cache_read_input_tokens
-                            .max(data.cache_read_input_tokens);
-                        row.totals.output_tokens = row.totals.output_tokens.max(data.output_tokens);
-                        row.totals.total_tokens = row.totals.total_tokens.max(data.total_tokens);
-                        row.totals.cost_usd = row.totals.cost_usd.max(data.cost_usd);
-                    }
+                    keep_larger_run(&mut row.totals, &saved_counts(&data));
                 } else {
-                    let totals = TokenCounts {
-                        input_tokens: data.input_tokens,
-                        cache_creation_input_tokens: data.cache_creation_input_tokens,
-                        cache_read_input_tokens: data.cache_read_input_tokens,
-                        output_tokens: data.output_tokens,
-                        reasoning_output_tokens: 0,
-                        total_tokens: data.total_tokens,
-                        cost_usd: data.cost_usd,
-                    };
+                    let totals = saved_counts(&data);
                     let mut sources = BTreeMap::new();
                     sources.insert("history.db".to_string(), totals.clone());
                     rows.push(DailyRow {
@@ -446,16 +449,7 @@ pub fn merge_history_db_with_map(
                     }
                     // Direct monthly row in history.db
                     let entry = monthly_db_direct.entry(date_key.clone()).or_default();
-                    entry.input_tokens = entry.input_tokens.max(data.input_tokens);
-                    entry.cache_creation_input_tokens = entry
-                        .cache_creation_input_tokens
-                        .max(data.cache_creation_input_tokens);
-                    entry.cache_read_input_tokens = entry
-                        .cache_read_input_tokens
-                        .max(data.cache_read_input_tokens);
-                    entry.output_tokens = entry.output_tokens.max(data.output_tokens);
-                    entry.total_tokens = entry.total_tokens.max(data.total_tokens);
-                    entry.cost_usd = entry.cost_usd.max(data.cost_usd);
+                    keep_larger_run(entry, &saved_counts(&data));
                 } else if date_key.len() == 10 && date_key.contains('-') {
                     if let Ok(d) = chrono::NaiveDate::parse_from_str(&date_key, "%Y-%m-%d") {
                         if let Some(f) = filter {
@@ -490,48 +484,14 @@ pub fn merge_history_db_with_map(
 
                 let mut db_totals = TokenCounts::default();
                 if let Some(d) = direct {
-                    db_totals.input_tokens = db_totals.input_tokens.max(d.input_tokens);
-                    db_totals.cache_creation_input_tokens = db_totals
-                        .cache_creation_input_tokens
-                        .max(d.cache_creation_input_tokens);
-                    db_totals.cache_read_input_tokens = db_totals
-                        .cache_read_input_tokens
-                        .max(d.cache_read_input_tokens);
-                    db_totals.output_tokens = db_totals.output_tokens.max(d.output_tokens);
-                    db_totals.total_tokens = db_totals.total_tokens.max(d.total_tokens);
-                    db_totals.cost_usd = db_totals.cost_usd.max(d.cost_usd);
+                    keep_larger_run(&mut db_totals, d);
                 }
                 if let Some(ds) = daily_sum {
-                    db_totals.input_tokens = db_totals.input_tokens.max(ds.input_tokens);
-                    db_totals.cache_creation_input_tokens = db_totals
-                        .cache_creation_input_tokens
-                        .max(ds.cache_creation_input_tokens);
-                    db_totals.cache_read_input_tokens = db_totals
-                        .cache_read_input_tokens
-                        .max(ds.cache_read_input_tokens);
-                    db_totals.output_tokens = db_totals.output_tokens.max(ds.output_tokens);
-                    db_totals.total_tokens = db_totals.total_tokens.max(ds.total_tokens);
-                    db_totals.cost_usd = db_totals.cost_usd.max(ds.cost_usd);
+                    keep_larger_run(&mut db_totals, ds);
                 }
 
                 if let Some(row) = rows.iter_mut().find(|r| r.date == month_key) {
-                    if row.totals.total_tokens < db_totals.total_tokens {
-                        row.totals.input_tokens =
-                            row.totals.input_tokens.max(db_totals.input_tokens);
-                        row.totals.cache_creation_input_tokens = row
-                            .totals
-                            .cache_creation_input_tokens
-                            .max(db_totals.cache_creation_input_tokens);
-                        row.totals.cache_read_input_tokens = row
-                            .totals
-                            .cache_read_input_tokens
-                            .max(db_totals.cache_read_input_tokens);
-                        row.totals.output_tokens =
-                            row.totals.output_tokens.max(db_totals.output_tokens);
-                        row.totals.total_tokens =
-                            row.totals.total_tokens.max(db_totals.total_tokens);
-                        row.totals.cost_usd = row.totals.cost_usd.max(db_totals.cost_usd);
-                    }
+                    keep_larger_run(&mut row.totals, &db_totals);
                 } else {
                     let mut sources = BTreeMap::new();
                     sources.insert("history.db".to_string(), db_totals.clone());
@@ -574,23 +534,7 @@ pub fn merge_history_db_with_map(
             }
             for (week_key, db_totals) in weekly_db {
                 if let Some(row) = rows.iter_mut().find(|r| r.date == week_key) {
-                    if row.totals.total_tokens < db_totals.total_tokens {
-                        row.totals.input_tokens =
-                            row.totals.input_tokens.max(db_totals.input_tokens);
-                        row.totals.cache_creation_input_tokens = row
-                            .totals
-                            .cache_creation_input_tokens
-                            .max(db_totals.cache_creation_input_tokens);
-                        row.totals.cache_read_input_tokens = row
-                            .totals
-                            .cache_read_input_tokens
-                            .max(db_totals.cache_read_input_tokens);
-                        row.totals.output_tokens =
-                            row.totals.output_tokens.max(db_totals.output_tokens);
-                        row.totals.total_tokens =
-                            row.totals.total_tokens.max(db_totals.total_tokens);
-                        row.totals.cost_usd = row.totals.cost_usd.max(db_totals.cost_usd);
-                    }
+                    keep_larger_run(&mut row.totals, &db_totals);
                 } else {
                     let mut sources = BTreeMap::new();
                     sources.insert("history.db".to_string(), db_totals.clone());
@@ -623,6 +567,11 @@ pub fn init_history_db() -> Result<Connection> {
          PRAGMA mmap_size=67108864;
          PRAGMA busy_timeout=3000;",
     );
+    create_history_table(&conn)?;
+    Ok(conn)
+}
+
+fn create_history_table(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS daily_history (
             date TEXT PRIMARY KEY,
@@ -636,7 +585,7 @@ pub fn init_history_db() -> Result<Connection> {
         )",
         [],
     )?;
-    Ok(conn)
+    Ok(())
 }
 
 /// Persist current report rows to history.db SQLite.
@@ -647,20 +596,25 @@ pub fn persist_report_rows(rows: &[DailyRow]) -> Result<()> {
     let Ok(mut conn) = init_history_db() else {
         return Ok(());
     };
+    persist_rows(&mut conn, rows)
+}
+
+fn persist_rows(conn: &mut Connection, rows: &[DailyRow]) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
 
     let Ok(tx) = conn.transaction() else {
         return Ok(());
     };
 
+    // The columns of a day come from one run, the one that saw the most tokens.
     let mut stmt = tx.prepare(
         "INSERT INTO daily_history (date, input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens, total_tokens, cost_usd, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(date) DO UPDATE SET
-            input_tokens = MAX(input_tokens, excluded.input_tokens),
-            cache_creation_tokens = MAX(cache_creation_tokens, excluded.cache_creation_tokens),
-            cache_read_tokens = MAX(cache_read_tokens, excluded.cache_read_tokens),
-            output_tokens = MAX(output_tokens, excluded.output_tokens),
+            input_tokens = CASE WHEN excluded.total_tokens >= total_tokens THEN excluded.input_tokens ELSE input_tokens END,
+            cache_creation_tokens = CASE WHEN excluded.total_tokens >= total_tokens THEN excluded.cache_creation_tokens ELSE cache_creation_tokens END,
+            cache_read_tokens = CASE WHEN excluded.total_tokens >= total_tokens THEN excluded.cache_read_tokens ELSE cache_read_tokens END,
+            output_tokens = CASE WHEN excluded.total_tokens >= total_tokens THEN excluded.output_tokens ELSE output_tokens END,
             total_tokens = MAX(total_tokens, excluded.total_tokens),
             cost_usd = MAX(cost_usd, excluded.cost_usd),
             updated_at = excluded.updated_at",
@@ -690,6 +644,55 @@ pub fn persist_report_rows(rows: &[DailyRow]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_day_comes_from_one_run_and_adds_up() {
+        let counts = |[input, write, read, output]: [u64; 4], cost_usd: f64| TokenCounts {
+            input_tokens: input,
+            cache_creation_input_tokens: write,
+            cache_read_input_tokens: read,
+            output_tokens: output,
+            reasoning_output_tokens: 0,
+            total_tokens: input + write + read + output,
+            cost_usd,
+        };
+        let adds_up = |t: &TokenCounts| t.prompt_tokens() + t.output_tokens == t.total_tokens;
+        let small = counts([90, 10, 100, 5], 2.0);
+        let large = counts([5, 20, 400, 9], 1.5);
+
+        // In the file, in either order, and again with the same numbers.
+        for runs in [[&small, &large, &large], [&large, &small, &small]] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            create_history_table(&conn).unwrap();
+            for totals in runs {
+                let row = DailyRow {
+                    date: "2026-10-01".to_string(),
+                    totals: totals.clone(),
+                    models: BTreeMap::new(),
+                    sources: BTreeMap::new(),
+                    models_by_source: BTreeMap::new(),
+                    activity: None,
+                };
+                persist_rows(&mut conn, &[row]).unwrap();
+            }
+            let saved: (i64, i64, i64, i64, i64, f64) = conn
+                .query_row(
+                    "SELECT input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens, total_tokens, cost_usd FROM daily_history",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                )
+                .unwrap();
+            assert_eq!(saved, (5, 20, 400, 9, 434, 2.0));
+        }
+
+        // And on screen.
+        let mut shown = small.clone();
+        keep_larger_run(&mut shown, &large);
+        assert!(adds_up(&shown));
+        assert_eq!((shown.total_tokens, shown.cost_usd), (434, 2.0));
+        keep_larger_run(&mut shown, &small);
+        assert_eq!(shown.input_tokens, 5);
+    }
 
     #[test]
     fn test_apply_monthly_overrides_updates_lower_row() {
