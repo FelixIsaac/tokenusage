@@ -174,7 +174,7 @@ pub(super) fn parse_files_with_cache(
                         cache_key: key,
                         fingerprint,
                         strategy: ParseStrategy::Incremental {
-                            base_cache: cached.clone(),
+                            base_cache: Box::new(cached.clone()),
                         },
                     }));
                 }
@@ -276,7 +276,9 @@ pub(super) fn parse_files_with_cache(
                                     file: files[idx].clone(),
                                     cache_key: key,
                                     fingerprint: fp,
-                                    strategy: ParseStrategy::Incremental { base_cache: entry },
+                                    strategy: ParseStrategy::Incremental {
+                                        base_cache: Box::new(entry),
+                                    },
                                 });
                             } else {
                                 parse_jobs.push(FileParseJob {
@@ -333,7 +335,9 @@ pub(super) fn parse_files_with_cache(
                         file: files[idx].clone(),
                         cache_key: key,
                         fingerprint: fp,
-                        strategy: ParseStrategy::Incremental { base_cache: entry },
+                        strategy: ParseStrategy::Incremental {
+                            base_cache: Box::new(entry),
+                        },
                     });
                 } else {
                     parse_jobs.push(FileParseJob {
@@ -346,29 +350,39 @@ pub(super) fn parse_files_with_cache(
             }
         }
 
-        let decoded_hits: Vec<Vec<InternalEvent>> = raw_hits
-            .par_iter()
-            .map(|(idx, meta, blob)| {
-                match decode_cached_file_entry(
-                    blob,
-                    meta.fingerprint,
-                    meta.stats.clone(),
-                    meta.parsed_offset,
-                ) {
-                    Ok(entry) => hydrate_cached_internal_events_owned(
-                        &files[*idx],
-                        entry,
-                        filter,
-                        timezone,
-                        &pricing,
-                        &stats,
-                    ),
-                    Err(_) => Vec::new(),
-                }
-            })
-            .collect();
+        let decoded_hits: Vec<std::result::Result<Vec<InternalEvent>, (usize, FileFingerprint)>> =
+            raw_hits
+                .par_iter()
+                .map(|(idx, meta, blob)| {
+                    match decode_cached_file_entry(
+                        blob,
+                        meta.fingerprint,
+                        meta.stats.clone(),
+                        meta.parsed_offset,
+                    ) {
+                        Ok(entry) => Ok(hydrate_cached_internal_events_owned(
+                            &files[*idx],
+                            entry,
+                            filter,
+                            timezone,
+                            &pricing,
+                            &stats,
+                        )),
+                        Err(_) => Err((*idx, meta.fingerprint)),
+                    }
+                })
+                .collect();
         for hit in decoded_hits {
-            internal_events.extend(hit);
+            match hit {
+                Ok(events) => internal_events.extend(events),
+                // An entry that can't be understood says nothing about the log: read it.
+                Err((idx, fingerprint)) => parse_jobs.push(FileParseJob {
+                    file: files[idx].clone(),
+                    cache_key: cache_file_key(&files[idx].path),
+                    fingerprint,
+                    strategy: ParseStrategy::Full,
+                }),
+            }
         }
     }
 
@@ -1351,7 +1365,7 @@ fn discover_with_listing(
     let keep_log = |path: &Path| !rules.should_skip_path(path) && is_provider_log(kind, path);
 
     found.extend(
-        super::listing::Listing::load(file, fnv1a_64(chosen_by.as_bytes()))
+        super::listing::Listing::load(file, fnv1a_64(chosen_by.as_bytes()), rules.relist)
             .logs(root, &keep_dir, &keep_log)
             .into_iter()
             .map(|path| DiscoveredFile {
@@ -1766,8 +1780,12 @@ pub(super) fn parse_single_file(
 
     if let ParseStrategy::Incremental { ref base_cache } = job.strategy {
         let seek_offset = base_cache.parsed_offset.min(job.fingerprint.size);
+        // Pi names its session in the first line, which is only remembered through its events.
+        let lost_session = job.file.source == SourceKind::Pi && base_cache.events.is_empty();
         // A log that was rewritten instead of added to has to be read from the start.
-        if seek_offset > 0 && read_tail_mark(&mut input, seek_offset) == Some(base_cache.tail_mark)
+        if seek_offset > 0
+            && !lost_session
+            && read_tail_mark(&mut input, seek_offset) == Some(base_cache.tail_mark)
         {
             parsed_offset = seek_offset;
             base_stats = base_cache.stats.clone();
@@ -1793,6 +1811,7 @@ pub(super) fn parse_single_file(
                     .codex_fork_anchor_ms
                     .and_then(DateTime::from_timestamp_millis);
                 codex_state.request_ledger_active = base_cache.codex_request_ledger_active;
+                codex_state.last_usage_signature = base_cache.codex_last_signature;
             } else if job.file.source == SourceKind::Pi
                 && let Some(prev_session) = base_cache
                     .events
@@ -2046,6 +2065,7 @@ pub(super) fn parse_single_file(
         codex_service_tier: codex_state.service_tier,
         codex_fork_anchor_ms: codex_state.fork_anchor_ts.map(|ts| ts.timestamp_millis()),
         codex_request_ledger_active: codex_state.request_ledger_active,
+        codex_last_signature: codex_state.last_usage_signature,
     };
 
     Some(ParsedFileOutput {
@@ -4897,7 +4917,19 @@ pub(super) async fn fetch_openrouter_pricing() -> Result<HashMap<String, Pricing
 
 pub(super) fn incremental_cache_path() -> Option<PathBuf> {
     let base = dirs::cache_dir()?;
-    Some(base.join("tokenusage").join("parse-cache-v3.db"))
+    Some(base.join("tokenusage").join("parse-cache-v4.db"))
+}
+
+/// Removes the cache of `tu` 1.14 and older once this version has saved its own. The name differs
+/// so that an older `tu live` still running during an upgrade can't write into the new cache.
+fn remove_v3_cache(path: &Path) {
+    for name in [
+        "parse-cache-v3.db",
+        "parse-cache-v3.db-wal",
+        "parse-cache-v3.db-shm",
+    ] {
+        let _ = std::fs::remove_file(path.with_file_name(name));
+    }
 }
 
 /// Pre-v3 monolithic JSON cache, migrated into SQLite on first run then removed.
@@ -5250,6 +5282,7 @@ fn load_incremental_cache_meta_inner(
 
 pub(super) fn save_incremental_cache(path: &Path, store: &mut IncrementalCacheStore) {
     if save_incremental_cache_inner(path, store).is_ok() {
+        remove_v3_cache(path);
         store.changed.clear();
         store.removed.clear();
         store.full_rewrite = false;
@@ -6192,6 +6225,48 @@ mod cache_tests {
     }
 
     #[test]
+    fn a_cache_entry_that_cannot_be_understood_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("tu-bad-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, db) = (dir.join("log.jsonl"), dir.join("cache.db"));
+        std::fs::write(&log, format!("{}\n", claude_line(1, 10))).unwrap();
+        let files = [DiscoveredFile {
+            source: SourceKind::Claude,
+            root: dir.clone(),
+            path: log,
+        }];
+        let count = |store: &mut IncrementalCacheStore| -> u64 {
+            let config = ParseFilesConfig {
+                filter: DateFilter::default(),
+                timezone: &TimeZoneMode::Utc,
+                pricing: Arc::new(PricingTable::default()),
+                worker_count: 1,
+                cache_enabled: true,
+                cache_path: Some(&db),
+                sort_events: true,
+            };
+            let out = parse_files_with_cache(&files, store, config);
+            let events = &out.loaded.events;
+            events.iter().map(|event| event.usage.output_tokens).sum()
+        };
+        let mut store = load_incremental_cache_meta(&db, "pk");
+        assert_eq!(count(&mut store), 10);
+        save_incremental_cache(&db, &mut store);
+        assert_eq!(count(&mut load_incremental_cache_meta(&db, "pk")), 10);
+
+        // What an older version would leave there: the same size and time, another format.
+        let conn = Connection::open(&db).unwrap();
+        let changed = conn
+            .execute("UPDATE files_v5 SET blob = x'545530350000'", [])
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(conn);
+        let mut store = load_incremental_cache_meta(&db, "pk");
+        assert_eq!(count(&mut store), 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_log_rewritten_to_something_longer_is_read_from_the_start() {
         let path = std::env::temp_dir().join(format!("tu-again-{}.jsonl", std::process::id()));
         let mut store = IncrementalCacheStore::new("pk".into());
@@ -6363,6 +6438,7 @@ mod cache_tests {
         old_entry.codex_service_tier = ServiceSpeed::Ultrafast;
         old_entry.codex_fork_anchor_ms = Some(123_456);
         old_entry.codex_request_ledger_active = true;
+        old_entry.codex_last_signature = Some((1, 2, 3, 4, 500));
         old_entry.events.push(CachedUsageEvent {
             timestamp: DateTime::parse_from_rfc3339("2026-01-10T12:00:00Z")
                 .unwrap()
@@ -6391,6 +6467,7 @@ mod cache_tests {
         assert_eq!(decoded.codex_service_tier, ServiceSpeed::Ultrafast);
         assert_eq!(decoded.codex_fork_anchor_ms, Some(123_456));
         assert!(decoded.codex_request_ledger_active);
+        assert_eq!(decoded.codex_last_signature, Some((1, 2, 3, 4, 500)));
         assert_eq!(decoded.events[0].cache_creation_1h_tokens, 55);
         assert_eq!(decoded.events[0].speed, ServiceSpeed::Fast);
         assert_eq!(decoded.events[0].model_calls, 3);

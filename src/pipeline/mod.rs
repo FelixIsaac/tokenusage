@@ -764,7 +764,11 @@ struct PathIgnoreRules {
     ignored_dir_names: HashSet<String>,
     path_fragments: Vec<String>,
     /// Where the names found in each folder are remembered; `None` lists everything every time.
+    #[cfg_attr(not(unix), allow(dead_code))]
     listing_dir: Option<PathBuf>,
+    /// List every folder again and replace what was remembered.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    relist: bool,
 }
 
 impl PathIgnoreRules {
@@ -787,7 +791,8 @@ impl PathIgnoreRules {
         Self {
             ignored_dir_names,
             path_fragments,
-            listing_dir: (!common.no_incremental_cache && !common.rebuild_cache)
+            relist: common.rebuild_cache,
+            listing_dir: (!common.no_incremental_cache)
                 .then(|| {
                     parsing::incremental_cache_path()?
                         .parent()
@@ -915,6 +920,8 @@ struct CachedFileEntry {
     codex_fork_anchor_ms: Option<i64>,
     #[serde(default)]
     codex_request_ledger_active: bool,
+    #[serde(default)]
+    codex_last_signature: Option<(u64, u64, u64, u64, u64)>,
 }
 
 impl Default for CachedFileEntry {
@@ -934,6 +941,7 @@ impl Default for CachedFileEntry {
             codex_service_tier: ServiceSpeed::Standard,
             codex_fork_anchor_ms: None,
             codex_request_ledger_active: false,
+            codex_last_signature: None,
         }
     }
 }
@@ -1039,7 +1047,7 @@ struct FileParseJob {
 #[derive(Debug, Clone)]
 enum ParseStrategy {
     Full,
-    Incremental { base_cache: CachedFileEntry },
+    Incremental { base_cache: Box<CachedFileEntry> },
 }
 
 #[derive(Debug, Default)]

@@ -58,10 +58,12 @@ fn changed_at(path: &Path, is_root: bool) -> Option<i64> {
 }
 
 impl Listing {
-    /// Loads the names kept in `path`, if they were chosen by the same `rules`.
-    pub(super) fn load(path: PathBuf, rules: u64) -> Self {
-        let known = std::fs::read(&path)
-            .ok()
+    /// Loads the names kept in `path`, if they were chosen by the same `rules`. With `relist` it
+    /// starts from nothing, lists everything and replaces what was kept.
+    pub(super) fn load(path: PathBuf, rules: u64, relist: bool) -> Self {
+        let known = (!relist)
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
             .and_then(|data| decode(&data, rules))
             .unwrap_or_default();
         Self {
@@ -359,10 +361,10 @@ mod tests {
         let root = dir.join("root");
         std::fs::write(root.join("one.jsonl"), "").unwrap();
         let file = dir.join("listing-test.bin");
-        let mut listing = Listing::load(file.clone(), 7);
+        let mut listing = Listing::load(file.clone(), 7, false);
         names(&mut listing, &root);
-        assert_eq!(Listing::load(file.clone(), 7).known, listing.known);
-        assert!(Listing::load(file.clone(), 8).known.is_empty());
+        assert_eq!(Listing::load(file.clone(), 7, false).known, listing.known);
+        assert!(Listing::load(file.clone(), 8, false).known.is_empty());
 
         let mut data = std::fs::read(&file).unwrap();
         for cut in 0..data.len() {

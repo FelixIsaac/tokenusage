@@ -19,7 +19,8 @@ pub(super) fn encode_cached_file_entry(entry: &CachedFileEntry) -> Vec<u8> {
         || entry.codex_last_totals.is_some()
         || entry.codex_service_tier != ServiceSpeed::Standard
         || entry.codex_fork_anchor_ms.is_some()
-        || entry.codex_request_ledger_active;
+        || entry.codex_request_ledger_active
+        || entry.codex_last_signature.is_some();
     out.push(u8::from(has_codex));
     if has_codex {
         match &entry.codex_last_model {
@@ -49,6 +50,12 @@ pub(super) fn encode_cached_file_entry(entry: &CachedFileEntry) -> Vec<u8> {
             None => out.push(0),
         }
         out.push(u8::from(entry.codex_request_ledger_active));
+        out.push(u8::from(entry.codex_last_signature.is_some()));
+        if let Some((a, b, c, d, e)) = entry.codex_last_signature {
+            for part in [a, b, c, d, e] {
+                write_u64(&mut out, part);
+            }
+        }
     }
 
     let mut models = Vec::<&str>::new();
@@ -159,6 +166,7 @@ pub(super) fn decode_cached_file_entry(
     let mut codex_service_tier = ServiceSpeed::Standard;
     let mut codex_fork_anchor_ms = None;
     let mut codex_request_ledger_active = false;
+    let mut codex_last_signature = None;
 
     if r.read_u8()? != 0 {
         if r.read_u8()? != 0 {
@@ -178,6 +186,15 @@ pub(super) fn decode_cached_file_entry(
             codex_fork_anchor_ms = Some(r.read_i64()?);
         }
         codex_request_ledger_active = r.read_u8()? != 0;
+        if r.read_u8()? != 0 {
+            codex_last_signature = Some((
+                r.read_u64()?,
+                r.read_u64()?,
+                r.read_u64()?,
+                r.read_u64()?,
+                r.read_u64()?,
+            ));
+        }
     }
 
     let models = r.read_shared_table()?;
@@ -280,6 +297,7 @@ pub(super) fn decode_cached_file_entry(
         codex_service_tier,
         codex_fork_anchor_ms,
         codex_request_ledger_active,
+        codex_last_signature,
     })
 }
 
