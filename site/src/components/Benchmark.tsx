@@ -3,13 +3,13 @@ import { motion } from "framer-motion";
 const BENCHMARKS = [
   {
     kicker: "Nothing new to read",
-    value: "0.1 s",
-    desc: "98 ms median for 19,609 Claude logs, 4.3 GB (tu 1.15.0, MacBook Air M5, January 2027).",
+    value: "52 ms",
+    desc: "Median for 19,609 Claude logs, 4.3 GB (tu 1.15.1, MacBook Air M5, January 2027).",
   },
   {
     kicker: "Everything read again",
-    value: "1.35 s",
-    desc: "The same 4.3 GB from scratch, on a busy computer. 1.14.0 took 2.55 s.",
+    value: "0.6 s",
+    desc: "The same 4.3 GB from scratch, with the logs already in memory. 1.14.0 took 0.69 s.",
   },
   {
     kicker: "Why",
