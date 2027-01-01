@@ -26,7 +26,7 @@ Upgrading rebuilds the parse cache once. With many logs the first run takes long
 - **Session table:** The first column is called `Session`, and session IDs are no longer split over two lines.
 
 ### Performance
-- **Reports in about half the time:** On 19,609 Claude Code logs (4.3 GB), a run with nothing new to read went from 178 to 98 ms, and reading everything again from 2.55 to 1.35 s. Peak memory with nothing new to read went from 186 to 110 MB. See the README for the setup.
+- **Faster repeat runs:** On 19,609 Claude Code logs (4.3 GB), a run with nothing new to read went from 91 to 52 ms, and reading everything again from 688 to 597 ms. Peak memory with nothing new to read went from 188 to 112 MB. (Measured again on a quiet computer. The first release notes had times from a busy one, which made the second gain look bigger.) See the README for the setup.
 - **Unchanged folders are not listed again.** `tu` remembers the names in each folder and checks the folder's change time (`ctime`), which programs can't set back. Every log's own size and time are still checked. Not on Windows, which has no such time.
 - **Logs are read in large pieces**, passing over lines without usage in bulk, with big and small logs handled by separate threads.
 - **Less work per request:** names are shared instead of copied, hashing is faster, and each local day is looked up once instead of once per log.

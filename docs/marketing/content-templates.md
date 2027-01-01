@@ -27,8 +27,8 @@ github.com/hanbu97/tokenusage
 ```
 tokenusage 1.15 against 1.14, 19,609 real Claude Code logs (4.3 GB):
 
-- nothing new to read: 178 -> 98 ms
-- everything read again: 2.55 -> 1.35 s
+- nothing new to read: 91 -> 52 ms
+- everything read again: 688 -> 597 ms
 
 Rust-native scan + parallel I/O + incremental cache.
 
@@ -236,8 +236,8 @@ The tool scans local JSONL session logs and provides:
 - shareable image cards (`tu img`)
 
 Performance was a priority. On 19,609 Claude Code logs (4.3 GB):
-- Nothing new to read: 98 ms
-- Everything read again: 1.35 s
+- Nothing new to read: 52 ms
+- Everything read again: 0.6 s
 
 This comes from Rust-native parsing, rayon parallelism, and incremental caching.
 

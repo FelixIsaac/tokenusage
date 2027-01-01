@@ -86,11 +86,11 @@ cargo install tokenusage --bin tu
 ### X / Twitter benchmark post
 
 ```text
-tokenusage 1.15 takes about half the time of 1.14 on my logs.
+tokenusage 1.15 answers repeat questions in about half the time of 1.14.
 
 19,609 Claude Code logs, 4.3 GB:
-- nothing new to read: 178 -> 98 ms
-- everything read again: 2.55 -> 1.35 s
+- nothing new to read: 91 -> 52 ms
+- everything read again: 688 -> 597 ms
 
 Main reason: it only looks at folders and logs that changed.
 
