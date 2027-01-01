@@ -185,8 +185,8 @@ impl DashboardState {
             total_tokens += tok;
             total_cost += cost;
 
-            *model_tokens.entry(e.model.clone()).or_insert(0) += tok;
-            *model_cost.entry(e.model.clone()).or_insert(0.0) += cost;
+            *model_tokens.entry(e.model.to_string()).or_insert(0) += tok;
+            *model_cost.entry(e.model.to_string()).or_insert(0.0) += cost;
 
             let proj = e.project.as_deref().unwrap_or("-").to_string();
             *project_tokens.entry(proj.clone()).or_insert(0) += tok;
@@ -194,7 +194,7 @@ impl DashboardState {
             *project_model_tokens
                 .entry(proj)
                 .or_default()
-                .entry(e.model.clone())
+                .entry(e.model.to_string())
                 .or_insert(0) += tok;
 
             let day_str = day_cache
@@ -206,20 +206,22 @@ impl DashboardState {
             *day_top_model
                 .entry(day_str)
                 .or_default()
-                .entry(e.model.clone())
+                .entry(e.model.to_string())
                 .or_insert(0) += tok;
 
             if !e.session.trim().is_empty() {
-                *session_tokens.entry(e.session.clone()).or_insert(0) += tok;
-                *session_cost.entry(e.session.clone()).or_insert(0.0) += cost;
-                session_meta.entry(e.session.clone()).or_insert_with(|| {
-                    let d = day_cache
-                        .date_of(e.timestamp)
-                        .format("%Y-%m-%d")
-                        .to_string();
-                    let p = e.project.as_deref().unwrap_or("-").to_string();
-                    (d, p)
-                });
+                *session_tokens.entry(e.session.to_string()).or_insert(0) += tok;
+                *session_cost.entry(e.session.to_string()).or_insert(0.0) += cost;
+                session_meta
+                    .entry(e.session.to_string())
+                    .or_insert_with(|| {
+                        let d = day_cache
+                            .date_of(e.timestamp)
+                            .format("%Y-%m-%d")
+                            .to_string();
+                        let p = e.project.as_deref().unwrap_or("-").to_string();
+                        (d, p)
+                    });
             }
         }
 
@@ -373,7 +375,7 @@ impl DashboardState {
                 });
             row.totals.add_assign(e.usage.to_counts());
             row.models
-                .entry(e.model.clone())
+                .entry(e.model.to_string())
                 .or_default()
                 .add_assign(e.usage.to_counts());
             let src = e.source.as_str().to_string();
@@ -384,7 +386,7 @@ impl DashboardState {
             row.models_by_source
                 .entry(src)
                 .or_default()
-                .insert(e.model.clone());
+                .insert(e.model.to_string());
         }
 
         let mut daily_rows: Vec<DailyRow> = daily_map.into_values().collect();
@@ -1165,7 +1167,7 @@ fn draw_breakdown_tab(frame: &mut ratatui::Frame<'_>, area: Rect, state: &Dashbo
             let cost = e.usage.cost_usd;
             let proj = sanitize_project_label(e.project.as_deref().unwrap_or("-"));
             let entry = model_map
-                .entry(e.model.clone())
+                .entry(e.model.to_string())
                 .or_insert_with(|| (0, 0.0, HashMap::new()));
             entry.0 += tok;
             entry.1 += cost;
@@ -1234,7 +1236,7 @@ fn draw_breakdown_tab(frame: &mut ratatui::Frame<'_>, area: Rect, state: &Dashbo
                 .or_insert_with(|| (0, 0.0, HashMap::new()));
             entry.0 += tok;
             entry.1 += cost;
-            let sub = entry.2.entry(e.model.clone()).or_insert((0, 0.0));
+            let sub = entry.2.entry(e.model.to_string()).or_insert((0, 0.0));
             sub.0 += tok;
             sub.1 += cost;
         }

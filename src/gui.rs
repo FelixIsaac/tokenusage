@@ -1078,7 +1078,7 @@ fn build_table_header(layout: TableLayout) -> Element<'static, Message> {
             column_separator(true),
             table_cell("Output", 2, Horizontal::Right, true, true),
             column_separator(true),
-            table_cell("Cache Create", 2, Horizontal::Right, true, true),
+            table_cell("Cache Write", 2, Horizontal::Right, true, true),
             column_separator(true),
             table_cell("Cache Read", 2, Horizontal::Right, true, true),
             column_separator(true),
@@ -1573,9 +1573,7 @@ fn format_u64(value: u64) -> String {
     out
 }
 
-fn format_usd(value: f64) -> String {
-    format!("${value:.2}")
-}
+use crate::types::format_usd;
 
 fn style_root(theme: &Theme) -> container::Style {
     let palette = theme.extended_palette();

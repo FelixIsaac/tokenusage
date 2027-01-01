@@ -152,9 +152,9 @@ fn test_cli_usage_trend_compares_adjacent_completed_periods() {
     assert!(table.contains("2026-07 → 2026-08"));
     assert!(table.contains("400,000 → 200,000 (-50.0%)"));
     assert!(table.contains("57.14% → 25.00% (-32.14 pp)"));
-    assert!(table.contains("Est. Cache Savings"));
+    assert!(table.contains("Cache Savings"));
     assert!(table.contains("Cost / 1M tok"));
-    assert!(table.contains("Largest Model Cost Change"));
+    assert!(table.contains("Biggest Change"));
 
     let weekly_table = run(&[
         "weekly",
@@ -163,7 +163,8 @@ fn test_cli_usage_trend_compares_adjacent_completed_periods() {
         "--until",
         "2026-09-14",
     ]);
-    assert!(weekly_table.contains("Top Provider"));
+    // With a single provider its share says nothing.
+    assert!(!weekly_table.contains("Top Provider"));
     assert!(weekly_table.contains("Top Model"));
     assert!(
         weekly_table.contains("claude-3-7-sonnet-20250219 (100.0%) → claude-opus-4-8 (100.0%)")

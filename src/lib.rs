@@ -232,15 +232,25 @@ pub fn run_blocking() -> Result<()> {
         return gui::run_gui(args);
     }
 
+    pipeline::waited_for_thread();
+    // Fails only when a pool exists already, which then does the work.
+    let _ = rayon::ThreadPoolBuilder::new()
+        .start_handler(|_| pipeline::waited_for_thread())
+        .build_global();
+
     // Calendar reports await I/O from one task and parallelize parsing with Rayon.
     // They can skip starting Tokio's scheduler workers while retaining its blocking pool.
     let mut builder = match &command {
         Commands::Daily(_) | Commands::Weekly(_) | Commands::Monthly(_) => {
+            pipeline::parsing::show_progress_on_terminal();
             tokio::runtime::Builder::new_current_thread()
         }
         _ => tokio::runtime::Builder::new_multi_thread(),
     };
-    let runtime = builder.enable_all().build()?;
+    let runtime = builder
+        .on_thread_start(pipeline::waited_for_thread)
+        .enable_all()
+        .build()?;
     runtime.block_on(dispatch(command))
 }
 

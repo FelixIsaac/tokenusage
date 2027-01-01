@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -181,6 +182,27 @@ pub struct TokenCounts {
     pub cost_usd: f64,
 }
 
+/// Dollars and cents with thousands separators: `$16,014.57`.
+pub(crate) fn format_usd(value: f64) -> String {
+    let text = format!("{:.2}", value.abs());
+    let (whole, cents) = text.split_once('.').unwrap_or((&text, "00"));
+    let mut out = String::with_capacity(text.len() + 6);
+    // What rounds to nothing has no sign.
+    if value < 0.0 && text != "0.00" {
+        out.push('-');
+    }
+    out.push('$');
+    for (at, digit) in whole.chars().enumerate() {
+        if at > 0 && (whole.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out.push('.');
+    out.push_str(cents);
+    out
+}
+
 impl TokenCounts {
     /// Everything sent to the model: uncached input, cache writes and cache reads.
     pub fn prompt_tokens(&self) -> u64 {
@@ -231,6 +253,8 @@ pub struct ActivitySummary {
 
 /// A single parsed token usage event from a log file.
 ///
+/// Names are shared: a log's events all point at one copy of its path, session and models.
+///
 /// Each event represents one API request/response pair recorded by an AI
 /// coding assistant.  Events carry the timestamp, model name, session
 /// identifier, and per-category token counts.
@@ -262,13 +286,13 @@ pub struct UsageEvent {
     /// Which tool produced this event.
     pub source: SourceKind,
     /// Model identifier (e.g. `"claude-sonnet-4-20250514"`).
-    pub model: String,
+    pub model: Arc<str>,
     /// Session or conversation identifier.
-    pub session: String,
+    pub session: Arc<str>,
     /// Project name, if detectable from the log path.
-    pub project: Option<String>,
+    pub project: Option<Arc<str>>,
     /// Absolute path to the source log file.
-    pub file_path: String,
+    pub file_path: Arc<str>,
     /// Token counts and estimated cost for this single event.
     pub usage: UsageAccumulator,
 }
@@ -1172,7 +1196,7 @@ impl CodexRawUsage {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CodexParseState {
     pub current_model: Option<String>,
     pub current_model_is_fallback: bool,
