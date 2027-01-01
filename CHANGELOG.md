@@ -2,13 +2,31 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [1.15.0] - 2027-01-01
 
-### Changed
-- **Clearer token columns:** `Input` is now `Uncached Input`, because it only counts prompt tokens that were neither read from nor written to the cache. The medium-width table shows `Prompt` (uncached + cache write + cache read), `Output` and `Cached %`, so `Prompt` + `Output` adds up to `Total Tokens`. JSON field names are unchanged.
+Upgrading rebuilds the parse cache once. With many logs the first run takes longer and shows how far it is. Recorded days in `history.db` are kept as they are, so a day that an older version counted too high stays too high there; `--no-history-db` shows what the logs say.
 
 ### Fixed
-- **Prompts counted twice through a gateway:** Some gateways log one Claude Code request first as all new input and then with its cache split. The parser kept the highest value of each field, so the same prompt was counted as both. It now keeps one snapshot per request. The parse cache rebuilds itself once after upgrading.
+- **Prompts counted twice through a gateway:** Some gateways log one Claude Code request first as all new input and then with its cache split. The highest value of each field was kept, so the same prompt was counted as both. Now one snapshot per request is kept.
+- **Half-written lines lost:** When `tu` read a log while its last line was still being written, that request was never counted afterwards. It is now read again once it is finished.
+- **Rewritten logs misread:** A log that was replaced by something longer was read on from the old place. `tu` now notices and reads it from the start.
+- **Changing rankings:** A request that a resumed or forked session had copied was credited to whichever log was read first, so `tu rank` and `tu session` could differ from run to run. The same log gets it every time now. Totals were not affected.
+- **Repeated Codex lines and Pi session names** could differ between a cached and a fresh run.
+- **Contradicting provider shares** in Insights: both now leave out history that has no known provider.
+- **Session table:** The first column is called `Session`, and session IDs are no longer split over two lines.
+
+### Performance
+@PERF@
+- **Unchanged folders are not listed again.** `tu` remembers the names in each folder and checks the folder's change time (`ctime`), which programs can't set back. Every log's own size and time are still checked. Not on Windows, which has no such time.
+- **Logs are read in large pieces**, passing over lines without usage in bulk, with big and small logs handled by separate threads.
+- **Less work per request:** names are shared instead of copied, hashing is faster, and each local day is looked up once instead of once per log.
+
+### Changed
+- **Clearer token columns:** `Input` is now `Uncached Input`, because it only counts prompt tokens that were neither read from nor written to the cache. The medium-width table shows `Prompt` (uncached + cache write + cache read), `Output` and `Cached %`, so `Prompt` + `Output` adds up to `Total Tokens`. `Cache Create` is now `Cache Write` everywhere. JSON field names are unchanged.
+- **Easier to read:** Numbers are right-aligned, amounts have thousands separators, and Insights says that costs are API list prices and not a subscription bill.
+- **Progress for long reads:** Daily, weekly and monthly reports say how much has been read when there is more than 1 GB to go through.
+- **Library:** In `UsageEvent`, `model`, `session` and `file_path` are now `Arc<str>` and `project` is `Option<Arc<str>>`. They still read like `&str`; use `.to_string()` for an owned `String`.
+- **CI** now also builds and tests on Windows.
 
 ## [1.14.0] - 2026-11-27
 

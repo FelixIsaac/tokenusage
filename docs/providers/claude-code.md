@@ -46,13 +46,9 @@ Each API assistant message is emitted one or more times (streaming progress / to
 
 1. **Full-line scanning & late fields**: Top-level `"type":"assistant"` and `"usage":{...}` frequently appear **after byte 2,048** (e.g., when long UUID/tool metadata precedes `"type"`). Fast pre-filters must scan the full line for `"usage"`, never a fixed prefix slice.
 2. **Duplicate keys & nullable arrays**: Real transcripts can include both `"sessionId"` and `"session_id"` (or `"requestId"` and `"request_id"`) on the same JSON object, and nullable `"iterations": null`, `"speed": null`, `"inference_geo": null`. Parsers must not fail with duplicate-field or null-sequence deserialization errors.
-3. **Max-merge deduplication (intra-file and cross-file)**: Claude Code writes multiple rows sharing the same `message.id:requestId` across streaming updates, content blocks, subagents, or resumed/copied session transcripts. Instead of keeping first-seen, merge duplicate records using **`max()` per token channel**:
-   - `input_tokens = max(...)`
-   - `cache_creation_input_tokens = max(...)`
-   - `cache_creation_1h_tokens = max(...)`
-   - `cache_read_input_tokens = max(...)`
-   - `output_tokens = max(...)`
-   - `reported_cost_usd = max(...)`
+3. **One snapshot per request (intra-file and cross-file)**: Claude Code writes multiple rows sharing the same `message.id:requestId` across streaming updates, content blocks, subagents, or resumed/copied session transcripts. Keep the token split of exactly one of them: the row with the most `output_tokens`, then the one with the most cached tokens. Don't take the maximum of each field. Gateways can log a request first as all uncached input (`input_tokens: 390155`) and then with its cache split (`input_tokens: 435`, `cache_read_input_tokens: 387456`), and per-field maximums count that prompt twice.
+   - `reported_cost_usd = max(...)` across the rows.
+   - Messages without a request ID are matched by `message.id` alone, so a copy in a resumed session isn't counted again.
 4. **Placeholder models**: Skip `<synthetic>` / `synthetic` (local non-API placeholder messages) and bare family names (`opus`, `sonnet`, `haiku`).
 5. **1-Hour vs 5-Minute Cache Writes**: `usage.cache_creation_input_tokens` includes *both* 5m and 1h TTL writes. Split them as:
    - `cw_1h = min(usage.cache_creation.ephemeral_1h_input_tokens, cache_creation_input_tokens)`
@@ -62,6 +58,7 @@ Each API assistant message is emitted one or more times (streaming progress / to
    - Bracketed suffixes like `claude-opus-4-6[1m]` strip `[...]` before rate lookup (`claude-opus-4-6`).
 7. **Advisor Iterations**: `usage.iterations[]` entries with `type == "advisor_message"` and a non-synthetic `model` represent separate billable calls on the advisor model and emit their own usage record with dedupe key `${dedupeKey}:advisor:${index}` (inheriting executor `speed` and timestamp, with `reportedCostUsd = null`).
 8. **Side-channel text generation**: Modern Claude Code background title/summary calls should be ignored unless part of session assistant usage (`type != "assistant"` skipped).
+9. **Unfinished last lines**: A log can be read while Claude Code is still writing to it. `tu` counts a last line without a newline if it parses, and reads it again next time. Its cache ends at the last finished line and keeps a fingerprint of the 256 bytes before it, so a log that was rewritten instead of added to is read from the start.
 
 ## Token Semantics
 

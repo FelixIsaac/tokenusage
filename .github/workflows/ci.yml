@@ -54,6 +54,26 @@ jobs:
       - name: Tests
         run: cargo test --workspace --all-targets --all-features
 
+  windows-check:
+    name: Windows check + unit tests
+    runs-on: windows-latest
+    needs: [readme-sync-check]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check
+        run: cargo check --workspace --all-targets --all-features
+
+      - name: Unit tests
+        run: cargo test --lib
+
   npm-package-check:
     name: npm package dry-run
     runs-on: ubuntu-latest
