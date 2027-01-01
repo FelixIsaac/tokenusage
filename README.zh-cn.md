@@ -27,7 +27,7 @@
 
 **tokenusage** (`tu`) 是一款极速、100% 本地的 AI 编码助手用量与 Token 成本监控仪表盘（支持 CLI、TUI 与 GUI）。
 
-每次运行只读取有变化的日志（**19,609 个日志仅需 @CACHED@**，[实测](#-性能基准测试)），`tu` 将 **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi 与 Anthropic API** 的用量数据统一收录到一个本地控制面板中。
+每次运行只读取有变化的日志（**19,609 个日志仅需 0.1 秒**，[实测](#-性能基准测试)），`tu` 将 **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi 与 Anthropic API** 的用量数据统一收录到一个本地控制面板中。
 
 ---
 
@@ -300,7 +300,17 @@ tu img week
 
 ## ⚡ 性能基准测试
 
-@BENCHZH@
+在 19,609 个 Claude Code 日志（4.3 GB）上运行 `tu claude daily --json`，离线且不含历史记录。MacBook Air M5，10 核，24 GB，macOS 26.7，2027 年 1 月 1 日。每一轮两个版本都会以随机顺序各运行一次。
+
+| | `tu` 1.14.0 | `tu` 1.15.0 | 1.15.0 更快的轮数 |
+| :--- | ---: | ---: | ---: |
+| **没有新内容可读**（中位数） | 178 ms | **98 ms** | 31 / 31 |
+| **全部重新读取**（中位数，电脑繁忙时） | 2.55 s | **1.35 s** | 20 / 21 |
+| 处理器指令数，没有新内容可读 | 28 亿 | **13.5 亿** | |
+| 内存峰值，没有新内容可读 | 186 MB | **110 MB** | |
+
+两个版本在这些日志上统计出的 Token 数完全一致。此前的 README 对比的是 ccusage 18，而 ccusage 后来已大幅提速，因此在重新测量之前不再列出旧数据。
+
 ---
 
 ## 📁 本地数据存储路径

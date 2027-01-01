@@ -5,7 +5,7 @@
 <h1 align="center">tokenusage</h1>
 
 <p align="center">
-  <strong>Stop getting throttled without warning. Know your AI coding costs in 0.08s.</strong>
+  <strong>Stop getting throttled without warning. Know what your AI coding costs, in a fraction of a second.</strong>
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 
 **tokenusage** (`tu`) is a blazing-fast, 100% local CLI, TUI, and GUI dashboard for monitoring AI coding tool usage and token costs. 
 
-Parsing local logs in under **0.08 seconds** (214x faster than alternatives), `tu` unifies usage metrics across **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi, and Anthropic API** into a single local control plane.
+Reading only what changed since its last run (**0.1 s for 19,609 logs**, [measured](#-performance-benchmarks)), `tu` unifies usage metrics across **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi, and Anthropic API** into a single local control plane.
 
 ---
 
@@ -105,9 +105,10 @@ tu wrapped --prompt
 | Pain Point | tokenusage (`tu`) Solution |
 | :--- | :--- |
 | **Throttled mid-refactor without warning** | `tu live` shows real-time usage & quota remaining |
-| **No idea what AI coding costs daily** | `tu` gives an instant cost breakdown in 0.08s |
+| **No idea what AI coding costs daily** | `tu` prints the cost of every day, with a per-model breakdown |
 | **Logs scattered across multiple AI tools** | One merged dashboard across 10 AI providers |
-| **Existing log tools are slow on large logs** | 214x faster than ccusage (Rust + Rayon + SQLite WAL) |
+| **Reports get slow as logs pile up** | Only new and changed logs are read; unchanged folders aren't even listed |
+| **Resumed sessions counted twice** | Each Claude Code request counts once, also when a resumed or forked session copies it |
 | **Privacy concerns with cloud tracking** | 100% local parsing, zero telemetry leaves your machine |
 | **Need active coding time context** | `--with-activity` adds coding hours and tokens/hour context |
 | **Sharing progress with team/socials** | `tu img` generates high-res shareable image cards |
@@ -284,6 +285,16 @@ Daily, weekly, and monthly reports show a **Usage Trend** in Insights & Highligh
 
 The comparison uses the report's timezone and week start. Periods cut short by today or by `--since` and `--until` are excluded. Set `--until` to the last day of a past period to compare it with the period before it.
 
+Token columns in the tables:
+
+| Column | Meaning |
+| :--- | :--- |
+| **Uncached Input** | Prompt tokens that were neither read from nor written to the cache. Small numbers are normal: Claude Code caches nearly everything |
+| **Cache Write** / **Cache Read** | Prompt tokens written to and served from the cache |
+| **Prompt** | All three together, shown when the terminal is too narrow for them. `Prompt` + `Output` = `Total Tokens` |
+| **Cached %** | Share of the prompt served from the cache |
+| **Cost (USD)** | API list prices for the tokens in your logs. Not a bill: subscriptions cost less, and requests that never reached the logs are missing |
+
 ### 🌱 Carbon Footprint & Environmental Telemetry
 | Command | Aliases | Description |
 | :--- | :--- | :--- |
@@ -331,21 +342,18 @@ The comparison uses the report's timezone and week start. Periods cut short by t
 
 ## ⚡ Performance Benchmarks
 
-**Setup:** Apple M3 Max, macOS 15.6.1 · `tu` v1.11.2 vs `ccusage` v18.0.8
+`tu claude daily --json` on 19,609 Claude Code logs (4.3 GB), offline and without history. MacBook Air with M5, 10 cores, 24 GB, macOS 26.7, 1 January 2027. Both versions ran in every round, in random order.
 
-### Codex — 91 JSONL files, 1.7 GB (`~/.codex/sessions`)
+| | `tu` 1.14.0 | `tu` 1.15.0 | 1.15.0 was faster in |
+| :--- | ---: | ---: | ---: |
+| **Nothing new to read** (median) | 178 ms | **98 ms** | 31 of 31 rounds |
+| **Everything read again** (median, on a busy computer) | 2.55 s | **1.35 s** | 20 of 21 rounds |
+| Processor instructions, nothing new to read | 2.8 billion | **1.35 billion** | |
+| Peak memory, nothing new to read | 186 MB | **110 MB** | |
 
-| Mode | `tu codex daily` | `bunx @ccusage/codex` | Speedup |
-| :--- | :---: | :---: | :---: |
-| **Cold (rebuild cache)** | **0.92s** | 20.76s | **22.6x** |
-| **Warm (best of 5)** | **0.15s** | 20.76s | **138x** |
+Both versions counted the same tokens on these logs: in daily, weekly, monthly and per-project reports, for a range of dates, and in four time zones.
 
-### Claude — 1,521 JSONL files, 2.2 GB (`~/.claude/projects`)
-
-| Mode | `tu claude daily` | `bunx ccusage` | Speedup |
-| :--- | :---: | :---: | :---: |
-| **Cold (rebuild cache)** | **0.73s** | 17.15s | **23.5x** |
-| **Warm (best of 5)** | **0.08s** | 17.15s | **214x** |
+Earlier versions of this README compared `tu` with ccusage 18. ccusage has become much faster since, so those numbers are gone until both are measured again.
 
 ---
 

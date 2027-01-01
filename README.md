@@ -27,7 +27,7 @@
 
 **tokenusage** (`tu`) is a blazing-fast, 100% local CLI, TUI, and GUI dashboard for monitoring AI coding tool usage and token costs. 
 
-Reading only what changed since its last run (**@CACHED@ for 19,609 logs**, [measured](#-performance-benchmarks)), `tu` unifies usage metrics across **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi, and Anthropic API** into a single local control plane.
+Reading only what changed since its last run (**0.1 s for 19,609 logs**, [measured](#-performance-benchmarks)), `tu` unifies usage metrics across **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi, and Anthropic API** into a single local control plane.
 
 ---
 
@@ -342,7 +342,19 @@ Token columns in the tables:
 
 ## ⚡ Performance Benchmarks
 
-@BENCH@
+`tu claude daily --json` on 19,609 Claude Code logs (4.3 GB), offline and without history. MacBook Air with M5, 10 cores, 24 GB, macOS 26.7, 1 January 2027. Both versions ran in every round, in random order.
+
+| | `tu` 1.14.0 | `tu` 1.15.0 | 1.15.0 was faster in |
+| :--- | ---: | ---: | ---: |
+| **Nothing new to read** (median) | 178 ms | **98 ms** | 31 of 31 rounds |
+| **Everything read again** (median, on a busy computer) | 2.55 s | **1.35 s** | 20 of 21 rounds |
+| Processor instructions, nothing new to read | 2.8 billion | **1.35 billion** | |
+| Peak memory, nothing new to read | 186 MB | **110 MB** | |
+
+Both versions counted the same tokens on these logs: in daily, weekly, monthly and per-project reports, for a range of dates, and in four time zones.
+
+Earlier versions of this README compared `tu` with ccusage 18. ccusage has become much faster since, so those numbers are gone until both are measured again.
+
 ---
 
 ## 📁 Local Data Locations
