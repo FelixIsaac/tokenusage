@@ -17,7 +17,7 @@ This is still an awareness problem, not a product problem.
 1. Better first-screen conversion on the repo page.
 2. Repeated distribution into channels where developers already compare tools.
 3. Shareable assets that make people repost without extra work.
-4. Clear proof that `tokenusage` is faster and supports merged Codex + Claude usage.
+4. Clear proof that `tokenusage` is fast and supports merged Codex + Claude usage.
 
 ## Immediate Repo-Side Conversion Checklist
 
@@ -51,7 +51,7 @@ This is still an awareness problem, not a product problem.
 ## Post Angles That Fit tokenusage
 
 1. "I wanted one local usage tracker for Codex + Claude, so I wrote one in Rust."
-2. "ccusage is great, but I needed something much faster on large local logs."
+2. "My logs grew to gigabytes, and I wanted the answer in a tenth of a second."
 3. "I added shareable image cards so AI coding usage can be posted like a stat card."
 4. "Real-time Codex/Claude usage in CLI, TUI, and GUI without uploading logs."
 
@@ -75,7 +75,7 @@ Built a fast local token usage tracker for AI coding workflows:
 - merged Codex + Claude usage
 - CLI / live TUI / GUI
 - shareable daily + weekly stat cards
-- much faster than ccusage on my local logs
+- 0.1 s for 19,609 logs it has read before
 
 Repo: https://github.com/hanbu97/tokenusage
 
@@ -86,13 +86,13 @@ cargo install tokenusage --bin tu
 ### X / Twitter benchmark post
 
 ```text
-I benchmarked tokenusage against ccusage on real local logs.
+tokenusage 1.15 takes about half the time of 1.14 on my logs.
 
-Warm-cache results on my machine:
-- 138x faster on Codex logs
-- 214x faster on Claude logs
+19,609 Claude Code logs, 4.3 GB:
+- nothing new to read: 178 -> 98 ms
+- everything read again: 2.55 -> 1.35 s
 
-Main reason: Rust-native scan/parsing + aggressive cache reuse.
+Main reason: it only looks at folders and logs that changed.
 
 Repo: https://github.com/hanbu97/tokenusage
 ```
@@ -116,7 +116,7 @@ The tool scans local logs, merges the results, and exposes:
 - a desktop GUI
 - shareable image cards for daily and weekly usage
 
-I also focused heavily on speed. On my local datasets it is much faster than ccusage, especially on warm cache runs.
+I also focused heavily on speed. On my local datasets a repeat run over 19,609 Claude logs takes 0.1 s.
 
 Repo: https://github.com/hanbu97/tokenusage
 ```

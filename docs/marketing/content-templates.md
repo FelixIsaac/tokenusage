@@ -12,11 +12,11 @@ Ready-to-use templates for each platform. Copy, customize, and post.
 Built a fast local token tracker for Codex + Claude Code.
 
 One command: `tu`
-Result: your daily AI coding costs in 0.08s
+Result: your daily AI coding costs in 0.1 s
 
 - merged Codex + Claude + Antigravity view
 - CLI / live TUI / GUI / shareable image cards
-- 214x faster than ccusage (benchmark in repo)
+- 0.1 s for 19,609 logs it has read before (benchmark in repo)
 - all local, no log upload
 
 github.com/hanbu97/tokenusage
@@ -25,11 +25,10 @@ github.com/hanbu97/tokenusage
 ### A2 — Benchmark post
 
 ```
-I benchmarked tokenusage against ccusage on real local logs.
+tokenusage 1.15 against 1.14, 19,609 real Claude Code logs (4.3 GB):
 
-Warm-cache results:
-- 138x faster on Codex logs (0.15s vs 20.76s)
-- 214x faster on Claude logs (0.08s vs 17.15s)
+- nothing new to read: 178 -> 98 ms
+- everything read again: 2.55 -> 1.35 s
 
 Rust-native scan + parallel I/O + incremental cache.
 
@@ -76,7 +75,7 @@ github.com/hanbu97/tokenusage
 ### B1 — r/ClaudeAI
 
 ```
-Title: How I track my Claude Code costs locally in 0.08s (with benchmarks)
+Title: How I track my Claude Code costs locally in 0.1 s (with benchmarks)
 
 I've been using Claude Code heavily and wanted a fast way to see my daily/weekly
 token usage without uploading anything.
@@ -88,7 +87,7 @@ Built `tokenusage` (`tu`) in Rust. Scans local JSONL logs, gives you:
 - Shareable image cards (`tu img`)
 - Also supports Codex, Gemini, OpenCode, and Antigravity in one unified view
 
-Performance: 1,521 files (2.2 GB), warm cache = 0.08s (vs ccusage 17.15s)
+Performance: 19,609 logs (4.3 GB), already read once = 0.1 s
 
 Install: npm i -g tokenusage
 Repo: github.com/hanbu97/tokenusage
@@ -105,9 +104,9 @@ Sharing a Rust project I've been working on. `tokenusage` (`tu`) scans local
 AI coding session logs and gives usage/cost reports.
 
 Technical highlights:
-- rayon for parallel JSONL parsing across ~1500 files
+- rayon for parallel JSONL parsing across 19,609 files
 - Incremental cache (mtime + size check, skip unchanged files)
-- 0.08s warm-cache on 2.2 GB of Claude logs
+- 0.1 s on 4.3 GB of Claude logs it has read before
 - ratatui for live TUI, iced for desktop GUI
 - plotters + image crate for shareable PNG cards
 
@@ -162,7 +161,7 @@ github.com/hanbu97/tokenusage
 ### C1 — Launch post
 
 ```
-Title: 用 Rust 写了个多数据源 AI token 追踪 CLI，0.08 秒出结果
+Title: 用 Rust 写了个多数据源 AI token 追踪 CLI，0.1 秒出结果
 
 日常同时用 Codex、Claude Code、Gemini CLI 和 OpenCode，想知道每天花了多少 token 和钱。
 写了 tokenusage（命令 tu），Rust 并行扫描 + 增量缓存。
@@ -198,14 +197,14 @@ GitHub: github.com/hanbu97/tokenusage
 ### D1 — Technical story
 
 ```
-I built a CLI that tracks AI coding costs 214x faster than existing tools.
+I built a CLI that answers "what does my AI coding cost?" in 0.1 s.
 
 I use Codex, Claude Code, Gemini CLI, and OpenCode daily. Multiple tools and log directories, no unified view.
 
-Existing solutions were either slow (17+ seconds), cloud-only, or single-source.
+What I found was cloud-only or covered a single tool.
 
 So I built tokenusage in Rust:
-- 0.08s warm-cache on 2.2 GB of logs
+- 0.1 s on 4.3 GB of logs it has read before
 - One dashboard: Codex + Claude + Gemini + OpenCode + Antigravity
 - Privacy-first: all local
 
@@ -223,7 +222,7 @@ What tools do you use to track your AI coding costs?
 ### Show HN
 
 ```
-Title: Show HN: tokenusage – Track AI coding costs locally, 214x faster (Rust)
+Title: Show HN: tokenusage – Track AI coding costs locally, in 0.1 s (Rust)
 
 Body:
 I built tokenusage because I wanted one local view of token and cost usage
@@ -236,9 +235,9 @@ The tool scans local JSONL session logs and provides:
 - desktop GUI (`tu gui`)
 - shareable image cards (`tu img`)
 
-Performance was a priority. On my local datasets (1,521 files, 2.2 GB):
-- Warm cache: 0.08s (vs ccusage 17.15s = 214x faster)
-- Cold cache: 0.73s (vs 17.15s = 23.5x faster)
+Performance was a priority. On 19,609 Claude Code logs (4.3 GB):
+- Nothing new to read: 98 ms
+- Everything read again: 1.35 s
 
 This comes from Rust-native parsing, rayon parallelism, and incremental caching.
 
@@ -266,7 +265,7 @@ Key features:
 - Merged Codex + Claude Code + Antigravity dashboard
 - CLI report, live TUI (ratatui), desktop GUI (iced)
 - Shareable PNG image cards (plotters + image)
-- 214x faster than ccusage on warm cache (parallel scan + incremental cache)
+- 0.1 s for 19,609 logs it has read before (parallel scan + incremental cache)
 
 Install: cargo install tokenusage --bin tu
 Repo: https://github.com/hanbu97/tokenusage
@@ -283,10 +282,10 @@ Use these as opening lines to increase engagement:
 | Type | Hook |
 |---|---|
 | Curiosity | "I was spending $47/day on AI coding and didn't know it." |
-| Curiosity | "214x is not a typo. Here's the benchmark." |
+| Curiosity | "19,609 log files. 0.1 seconds. Here's the benchmark." |
 | Story | "Last week my Claude Code hit the rate limit mid-refactor." |
-| Value | "How to know your exact AI coding costs in 0.08 seconds:" |
-| Contrarian | "I stopped using ccusage and built something 214x faster." |
+| Value | "What your AI coding costs, in 0.1 seconds:" |
+| Contrarian | "Your usage tool shouldn't read the same log twice." |
 | Challenge | "Show me your AI coding costs. Run `tu img`. Reply with your card." |
 
 ---
@@ -295,7 +294,7 @@ Use these as opening lines to increase engagement:
 
 | Pillar | Share | Example topics |
 |---|---|---|
-| Performance / data insights | 35% | "214x faster: how and why", benchmark deep-dive |
+| Performance / data insights | 35% | "19,609 logs in 0.1 s: how", benchmark deep-dive |
 | Tutorials / how-to | 30% | "tu top: htop for tokens", "tu img: share your stats" |
 | Developer story | 20% | "Why I chose Rust for a CLI", "building a TUI in ratatui" |
 | Release updates | 10% | "v1.4.0: what's new" |

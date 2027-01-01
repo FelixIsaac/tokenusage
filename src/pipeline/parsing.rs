@@ -2770,6 +2770,8 @@ fn parse_claude_usage_line_records(line: &str) -> MultiLineResult {
         .request_id
         .as_deref()
         .or(rec.request_id_snake.as_deref());
+    // Both IDs, because Claude Code repeats the request ID when it retries a broken answer: the two
+    // messages are separate calls, and the second reads what the first wrote to the cache.
     let dedupe_base = if message_id.is_some() || request_id.is_some() {
         Some(format!(
             "{}:{}",
@@ -2817,8 +2819,20 @@ fn parse_claude_usage_line_records(line: &str) -> MultiLineResult {
     });
 
     if let Some(u) = usage_ref {
-        for (idx, iter) in u.iterations.as_deref().unwrap_or(&[]).iter().enumerate() {
-            if iter.iter_type.as_deref() != Some("advisor_message") {
+        let iterations = u.iterations.as_deref().unwrap_or(&[]);
+        let kind = |iter: &ClaudeIteration, kind: &str| iter.iter_type.as_deref() == Some(kind);
+        let fallback = iterations
+            .iter()
+            .rposition(|iter| kind(iter, "fallback_message"))
+            .unwrap_or(0);
+        for (idx, iter) in iterations.iter().enumerate() {
+            // When a model refuses partway and another one finishes, the refused attempt is billed
+            // too, but the usage of the message leaves it out. An attempt that refused before any
+            // output is billed for some reasons only, and the logs rarely name the reason.
+            let refused = idx < fallback
+                && (kind(iter, "message") || kind(iter, "fallback_message"))
+                && iter.output_tokens.unwrap_or(0) > 0;
+            if !refused && !kind(iter, "advisor_message") {
                 continue;
             }
             let Some(adv_model) = iter
@@ -2845,9 +2859,11 @@ fn parse_claude_usage_line_records(line: &str) -> MultiLineResult {
                 .as_ref()
                 .and_then(|c| c.ephemeral_1h_input_tokens)
                 .unwrap_or(0);
-            let adv_hash = dedupe_base
-                .as_deref()
-                .map(|k| fnv1a_64(format!("{k}:advisor:{idx}").as_bytes()));
+            let adv_hash = dedupe_base.as_deref().map(|k| {
+                fnv1a_64(
+                    format!("{k}:{}:{idx}", if refused { "refused" } else { "advisor" }).as_bytes(),
+                )
+            });
             out.push(ParsedRecord {
                 event: UsageEvent {
                     timestamp,
@@ -6102,6 +6118,52 @@ mod cache_tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].event.usage.input_tokens, 100);
         assert_eq!(records[0].event.usage.output_tokens, 25);
+    }
+
+    #[test]
+    fn a_refused_attempt_counts_only_if_it_gave_output_and_a_fallback_followed() {
+        let models = |iterations: &str| -> Vec<(String, u64)> {
+            let line = format!(
+                r#"{{"type":"assistant","timestamp":"2026-10-01T10:00:00Z","requestId":"req_011CabcdefghijklmnopqrsT","message":{{"id":"m","model":"claude-opus-5","usage":{{"input_tokens":2,"cache_read_input_tokens":300,"output_tokens":50,"iterations":[{iterations}]}}}}}}"#
+            );
+            let MultiLineResult::Parsed(records) = parse_claude_usage_line_records(&line) else {
+                panic!("expected the line to parse");
+            };
+            let events = records.into_iter().map(|record| record.event);
+            events
+                .map(|event| (event.model.to_string(), event.usage.total_tokens()))
+                .collect()
+        };
+        let answer = ("claude-opus-5".to_string(), 352);
+        let refused = |output: u64| {
+            format!(
+                r#"{{"type":"message","model":"claude-fable-5-1","input_tokens":2,"cache_creation_input_tokens":300,"output_tokens":{output}}}"#
+            )
+        };
+        let last = r#"{"type":"fallback_message","model":"claude-opus-5","input_tokens":2,"cache_read_input_tokens":300,"output_tokens":50}"#;
+        assert_eq!(
+            models(&format!("{},{last}", refused(40))),
+            [answer.clone(), ("claude-fable-5-1".to_string(), 342)]
+        );
+        // Refused before any output, and an ordinary answer with its only attempt listed.
+        let none = format!("{},{last}", refused(0));
+        assert_eq!(models(&none), std::slice::from_ref(&answer));
+        assert_eq!(models(&refused(50)), [answer]);
+    }
+
+    #[test]
+    fn a_retry_under_the_same_request_id_is_a_call_of_its_own() {
+        let key = |message: &str| {
+            let line = format!(
+                r#"{{"type":"assistant","timestamp":"2026-10-01T10:00:00Z","requestId":"req_011CabcdefghijklmnopqrsT","message":{{"id":"{message}","model":"claude-opus-5","usage":{{"input_tokens":2,"output_tokens":50}}}}}}"#
+            );
+            let MultiLineResult::Parsed(records) = parse_claude_usage_line_records(&line) else {
+                panic!("expected the line to parse");
+            };
+            records[0].dedupe_hash
+        };
+        assert_eq!(key("a"), key("a"));
+        assert_ne!(key("a"), key("b"));
     }
 
     #[test]

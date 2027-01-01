@@ -2,14 +2,14 @@ import { motion } from "framer-motion";
 
 const BENCHMARKS = [
   {
-    kicker: "Claude warm run",
-    value: "214x faster",
-    desc: "0.08s vs 17.15s on a 1,521-file, 2.2 GB log set.",
+    kicker: "Nothing new to read",
+    value: "0.1 s",
+    desc: "98 ms median for 19,609 Claude logs, 4.3 GB (tu 1.15.0, MacBook Air M5, January 2027).",
   },
   {
-    kicker: "Codex warm run",
-    value: "138x faster",
-    desc: "0.15s vs 20.76s on a 91-file, 1.7 GB log set.",
+    kicker: "Everything read again",
+    value: "1.35 s",
+    desc: "The same 4.3 GB from scratch, on a busy computer. 1.14.0 took 2.55 s.",
   },
   {
     kicker: "Why",
@@ -42,7 +42,7 @@ export default function Benchmark() {
           Why switch
         </span>
         <h2 className="mt-0 font-[family-name:var(--font-display)] text-[clamp(2rem,4vw,3.5rem)] leading-none">
-          Faster than ccusage, broader than ccusage.
+          Fast on big logs, broad across tools.
         </h2>
         <p className="mt-4 text-text-soft leading-relaxed">
           The performance story and the product story matter together: fast parsing, merged multi-source reporting,
