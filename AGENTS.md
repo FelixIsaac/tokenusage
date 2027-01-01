@@ -9,7 +9,7 @@ Welcome AI agents and human contributors! This file defines the repository archi
 **tokenusage** (`tu`) is a blazing-fast, 100% local telemetry aggregator, cost calculator, and real-time rate-limit shield for AI coding assistants.
 
 1. **Zero-Cloud Local Privacy:** 100% local log and database parsing. No user transcripts or token logs ever leave the local machine.
-2. **Speed:** A run reads only logs that changed (`parse-cache-v4.db`) and lists only folders that changed (`listing-*.bin`, see `src/pipeline/listing.rs`). Publish a speed claim only with the setup, the versions and the date it was measured.
+2. **Speed:** A run reads only logs that changed (`parse-cache-v4.db`) and lists only folders that changed (`listing-*.bin`, see `src/pipeline/listing.rs`). Calendar reports take finished logs from daily sums (`days-*.bin`, see `src/pipeline/settled.rs`). Publish a speed claim only with the setup, the versions and the date it was measured.
 3. **Multi-Agent Parity:** Equal first-class support across all **10 AI providers** (Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek API, OpenRouter API, Kimi Moonshot, Anthropic API).
 
 ---
@@ -30,6 +30,7 @@ tokenusage/
 │       ├── mod.rs           # Pipeline module root
 │       ├── parsing.rs       # JSONL / Protobuf / Log parsing algorithms
 │       ├── official.rs      # API & OAuth token probes (Grok, Antigravity, DeepSeek, etc.)
+│       ├── settled.rs       # Keeps finished logs as daily sums (days-*.bin) for calendar reports
 │       ├── listing.rs       # Remembers folder contents, so unchanged folders are not listed again
 │       ├── log_lines.rs     # Reads logs line by line and passes over irrelevant lines in bulk
 │       └── cache_codec.rs   # Binary format of the SQLite parse cache (parse-cache-v4.db)
