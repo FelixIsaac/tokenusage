@@ -223,10 +223,31 @@ pub(super) fn parse_files_with_cache(
         }
     }
 
-    if (!fetch_hits.is_empty() || !fetch_incr.is_empty())
-        && let Some(path) = cache_path
-        && let Ok(conn) = open_cache_db_readonly(path)
-    {
+    let mut cache_conn = None;
+    if !fetch_hits.is_empty() || !fetch_incr.is_empty() {
+        cache_conn = cache_path
+            .and_then(|path| open_cache_db_readonly(path).ok())
+            .filter(|conn| {
+                conn.prepare("SELECT blob FROM files_v5 WHERE cache_key = ?1")
+                    .is_ok()
+            });
+        // Without the cache these logs have to be read, not left out.
+        if cache_conn.is_none() {
+            let hits = std::mem::take(&mut fetch_hits).into_iter();
+            let grown = std::mem::take(&mut fetch_incr).into_iter();
+            parse_jobs.extend(
+                hits.map(|(idx, key, meta)| (idx, key, meta.fingerprint))
+                    .chain(grown.map(|(idx, key, print, _)| (idx, key, print)))
+                    .map(|(idx, cache_key, fingerprint)| FileParseJob {
+                        file: files[idx].clone(),
+                        cache_key,
+                        fingerprint,
+                        strategy: ParseStrategy::Full,
+                    }),
+            );
+        }
+    }
+    if let Some(conn) = cache_conn {
         let mut raw_hits: Vec<(usize, CachedFileMeta, Vec<u8>)> =
             Vec::with_capacity(fetch_hits.len());
         if fetch_hits.len() + fetch_incr.len() > 512 {
@@ -949,22 +970,17 @@ fn usage_by_day(
         load_incremental_cache_meta(cache_path, &pricing_key)
     };
     let parsed = run(files, &mut store, Scope::AllAndSeen);
-    // A log that couldn't be opened may open next time, without looking any different.
     if let Some(place) = &place {
-        let settled = (parsed.loaded.stats.files_open_failed == 0)
-            .then(|| {
-                Settled::build(
-                    files,
-                    marks,
-                    &parsed.seen,
-                    &parsed.loaded.events,
-                    &store.meta,
-                    &pricing,
-                    timezone,
-                    now_secs,
-                )
-            })
-            .flatten();
+        let settled = Settled::build(
+            files,
+            marks,
+            &parsed.seen,
+            &parsed.loaded.events,
+            &store.meta,
+            &pricing,
+            timezone,
+            now_secs,
+        );
         match settled {
             Some(settled) => settled.save(place),
             None => drop(std::fs::remove_file(place)),
@@ -5826,7 +5842,7 @@ fn cached_usage_event_for_file(
 }
 
 /// Cache invalidation key — deliberately **independent of pricing**.
-fn cache_schema_key() -> String {
+pub(super) fn cache_schema_key() -> String {
     "estimate-v5.1-claude-fix".to_string()
 }
 
@@ -6587,6 +6603,14 @@ mod cache_tests {
         assert!(check("back in the first one", &dear, &utc));
         std::fs::remove_file(logs.join("e.jsonl")).unwrap();
         assert!(!check("a settled log is gone", &dear, &utc));
+        // A last line that isn't finished keeps its log out of the sums.
+        write("g.jsonl", &(line(40, 6) + line(41, 6).trim_end()), true);
+        check("an old log without a last line break", &dear, &utc);
+        write("g.jsonl", &(line(40, 6) + &line(41, 6)), true);
+        assert!(check("finished, and old again", &dear, &utc));
+        // The cache can vanish between two looks at it.
+        std::fs::remove_file(&cache).unwrap();
+        check("the cache is gone", &dear, &utc);
         for entry in std::fs::read_dir(&root).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|ext| ext == "bin") {

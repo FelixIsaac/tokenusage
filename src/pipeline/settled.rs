@@ -16,14 +16,15 @@ use chrono::{DateTime, Local, Offset, TimeZone, Utc};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
-use super::parsing::{cache_file_key, read_file_fingerprint};
+use super::parsing::{cache_file_key, cache_schema_key, read_file_fingerprint};
 use super::{
     CachedFileMeta, DiscoveredFile, FileFingerprint, INCREMENTAL_CACHE_VERSION, LocalDayCache,
     TimeZoneMode,
 };
 use crate::types::{ParseStats, PricingTable, SourceKind, UsageAccumulator, UsageEvent};
 
-const MAGIC: &[u8; 8] = b"TUDAYS1\n";
+/// Raise the number when sums made by an earlier build of the same version may be wrong.
+const MAGIC: &[u8; 8] = b"TUDAYS2\n";
 /// How long a log has to be left alone to count as settled.
 const QUIET_SECS: i64 = 24 * 3600;
 /// The sums are made again once they are a day old and this many more logs have gone quiet.
@@ -170,6 +171,11 @@ impl Settled {
         for (idx, (file, (_, print))) in files.iter().zip(marks).enumerate() {
             if file.source == SourceKind::Claude
                 && is_quiet(print, now_secs)
+                // Only if the cache holds all of it: not if it couldn't be opened, if reading it
+                // stopped early, or if its last line is unfinished.
+                && meta
+                    .get(&cache_file_key(&file.path))
+                    .is_some_and(|known| Some(known.fingerprint) == *print)
                 && let Some(path) = file.path.to_str()
             {
                 settled.insert(path, idx);
@@ -301,7 +307,7 @@ impl Settled {
 
         let mut out = Vec::with_capacity(events.len() + self.requests.len() * 8 + 64);
         out.extend_from_slice(MAGIC);
-        put(&mut out, u64::from(INCREMENTAL_CACHE_VERSION));
+        put(&mut out, made_by());
         put(&mut out, self.built_secs as u64);
         for count in [
             self.lines_total,
@@ -345,7 +351,7 @@ impl Settled {
             return None;
         }
         let mut input = Input(body);
-        if input.take(8)? != MAGIC || input.number()? != u64::from(INCREMENTAL_CACHE_VERSION) {
+        if input.take(8)? != MAGIC || input.number()? != made_by() {
             return None;
         }
         let mut out = Settled {
@@ -420,6 +426,18 @@ fn is_quiet(print: &Option<FileFingerprint>, now_secs: i64) -> bool {
     print.is_some_and(|p| p.modified_unix_secs < now_secs - QUIET_SECS)
 }
 
+/// Costs are kept ready-made, so the sums are only good for the version that made them.
+fn made_by() -> u64 {
+    let version = env!("CARGO_PKG_VERSION");
+    hash(
+        format!(
+            "{version} {INCREMENTAL_CACHE_VERSION} {}",
+            cache_schema_key()
+        )
+        .as_bytes(),
+    )
+}
+
 fn rate_key(pricing: &PricingTable, model: &str) -> u64 {
     hash(format!("{:?}", pricing.find_rate(model)).as_bytes())
 }
@@ -428,7 +446,7 @@ fn rate_key(pricing: &PricingTable, model: &str) -> u64 {
 fn zone_name(timezone: &TimeZoneMode) -> String {
     match timezone {
         TimeZoneMode::Utc => "UTC".to_string(),
-        TimeZoneMode::Named(zone) => format!("{zone} {}", env!("CARGO_PKG_VERSION")),
+        TimeZoneMode::Named(zone) => zone.to_string(),
         TimeZoneMode::Local => {
             let link = std::fs::read_link("/etc/localtime").unwrap_or_default();
             let mut name = format!("local {:?} {}", std::env::var_os("TZ"), link.display());
