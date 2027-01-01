@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.16.0] - 2027-01-02
+
+Upgrading rebuilds the parse cache once.
+
+### Performance
+- **Daily, weekly and monthly reports in half the time of 1.15.2:** 54 to 27 ms on 19,609 Claude Code logs (4.3 GB), with a third of the memory (111 to 36 MB). The more finished logs there are, the more it saves: on 64,000 logs a monthly report went from 264 to 78 ms.
+- Claude Code logs that haven't changed for a day are kept as one sum per day, model, session and project (`days-*.bin` beside the parse cache). Every log's size and time are still checked. When a finished log changes or disappears, a newer log repeats one of its requests, or prices, time zone or version change, everything is added up in full and the sums are made again. Reports with `--since`, `--until` or `--with-activity` work as before.
+
+### Fixed
+- **Fast mode priced as normal:** When the first log line of a request didn't name its speed and a later one said `fast`, the request was priced at the normal rate.
+- **Cache lost between two looks:** If the parse cache could be listed but not opened right after, its logs were left out of that report. They are read now.
+
 ## [1.15.2] - 2027-01-02
 
 ### Fixed
@@ -31,7 +43,7 @@ Upgrading rebuilds the parse cache once. With many logs the first run takes long
 - **Session table:** The first column is called `Session`, and session IDs are no longer split over two lines.
 
 ### Performance
-- **Faster repeat runs:** On 19,609 Claude Code logs (4.3 GB), a run with nothing new to read went from 91 to 52 ms, and reading everything again from 688 to 597 ms. Peak memory with nothing new to read went from 188 to 112 MB. (Measured again on a quiet computer. The first release notes had times from a busy one, which made the second gain look bigger.) See the README for the setup.
+- **Faster repeat runs:** On 19,609 Claude Code logs (4.3 GB), a run with nothing new to read went from 91 to 52 ms, and reading everything again takes 15 to 20% less time. Peak memory with nothing new to read went from 188 to 112 MB. (Measured again on a quiet computer. The first release notes had times from a busy one, which made the second gain look bigger.) See the README for the setup.
 - **Unchanged folders are not listed again.** `tu` remembers the names in each folder and checks the folder's change time (`ctime`), which programs can't set back. Every log's own size and time are still checked. Not on Windows, which has no such time.
 - **Logs are read in large pieces**, passing over lines without usage in bulk, with big and small logs handled by separate threads.
 - **Less work per request:** names are shared instead of copied, hashing is faster, and each local day is looked up once instead of once per log.

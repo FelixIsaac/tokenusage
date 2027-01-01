@@ -27,7 +27,7 @@
 
 **tokenusage** (`tu`) is a blazing-fast, 100% local CLI, TUI, and GUI dashboard for monitoring AI coding tool usage and token costs. 
 
-Reading only what changed since its last run (**52 ms for 19,609 logs**, [measured](#-performance-benchmarks)), `tu` unifies usage metrics across **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi, and Anthropic API** into a single local control plane.
+Reading only what changed since its last run (**27 ms for 19,609 logs**, [measured](#-performance-benchmarks)), `tu` unifies usage metrics across **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi, and Anthropic API** into a single local control plane.
 
 ---
 
@@ -107,7 +107,7 @@ tu wrapped --prompt
 | **Throttled mid-refactor without warning** | `tu live` shows real-time usage & quota remaining |
 | **No idea what AI coding costs daily** | `tu` prints the cost of every day, with a per-model breakdown |
 | **Logs scattered across multiple AI tools** | One merged dashboard across 10 AI providers |
-| **Reports get slow as logs pile up** | Only new and changed logs are read; unchanged folders aren't even listed |
+| **Reports get slow as logs pile up** | Only new and changed logs are read, and finished ones are kept as daily sums |
 | **Resumed sessions counted twice** | Each Claude Code request counts once, also when a resumed or forked session copies it |
 | **Privacy concerns with cloud tracking** | 100% local parsing, zero telemetry leaves your machine |
 | **Need active coding time context** | `--with-activity` adds coding hours and tokens/hour context |
@@ -342,16 +342,17 @@ Token columns in the tables:
 
 ## ⚡ Performance Benchmarks
 
-`tu claude daily --json` on 19,609 Claude Code logs (4.3 GB), offline and without history. MacBook Air with M5, 10 cores, 24 GB, macOS 26.7, 1 January 2027. Both versions ran in every round, in random order, on a computer that was at least 85% idle. On a busy one both take longer.
+`tu claude daily --json` on 19,609 Claude Code logs (4.3 GB), offline and without history. MacBook Air with M5, 10 cores, 24 GB, macOS 26.7, 2 January 2027. All versions ran in every round, in random order, and a round counted only if the computer was at least 80% idle before and after it. On a busy one they all take longer.
 
-| | `tu` 1.14.0 | `tu` 1.15.1 | 1.15.1 was faster in |
+| | `tu` 1.14.0 | `tu` 1.15.2 | `tu` 1.16.0 |
 | :--- | ---: | ---: | ---: |
-| **Nothing new to read** (median) | 91 ms | **52 ms** | 31 of 31 rounds |
-| **Everything read again** (median, logs already in memory) | 688 ms | **597 ms** | 21 of 21 rounds |
-| Processor instructions, nothing new to read | 2.8 billion | **1.38 billion** | |
-| Peak memory, nothing new to read | 188 MB | **112 MB** | |
+| **Nothing new to read** (median) | 94 ms | 54 ms | **27 ms** |
+| Processor instructions | 2.8 billion | 1.4 billion | **0.65 billion** |
+| Peak memory | 188 MB | 111 MB | **36 MB** |
 
-1.14.0 and 1.15.0 counted the same tokens on these logs: in daily, weekly, monthly and per-project reports, for a range of dates, and in four time zones. 1.15.1 adds only the attempts that a model refused partway.
+1.16.0 was the fastest in every round. Reading everything again (`--no-incremental-cache`) takes about as long as with 1.15.2, which is 15 to 20% less than with 1.14.0. The time itself varied too much between sessions to give one number: 0.3 to 0.7 s with the logs in memory.
+
+All three counted the same tokens on these logs, apart from the attempts that a model refused partway, which count since 1.15.1.
 
 Earlier versions of this README compared `tu` with ccusage 18. ccusage has become much faster since, so those numbers are gone until both are measured again.
 
