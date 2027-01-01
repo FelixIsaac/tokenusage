@@ -18,6 +18,7 @@ mod official;
 mod parity;
 pub(crate) mod parsing;
 mod pricing;
+mod settled;
 #[cfg(feature = "cli")]
 mod statusline;
 #[cfg(feature = "cli")]
@@ -292,6 +293,8 @@ pub(crate) struct LoadedUsage {
 struct ParsedUsageOutput {
     loaded: LoadedUsage,
     cache_dirty: bool,
+    /// Every Claude request as it was found, if `Scope` asks for it.
+    seen: Vec<settled::Seen>,
 }
 
 #[derive(Debug)]

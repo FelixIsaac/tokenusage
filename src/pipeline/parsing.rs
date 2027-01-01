@@ -61,6 +61,17 @@ pub(super) struct ParseFilesConfig<'a> {
     pub cache_enabled: bool,
     pub cache_path: Option<&'a Path>,
     pub sort_events: bool,
+    pub scope: Scope,
+}
+
+/// Which logs a run is given, and whether it also reports each Claude request it found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    /// All logs, so a cached log that isn't among them is gone.
+    All,
+    AllAndSeen,
+    /// Only the logs that aren't settled; the others stay in the cache.
+    RestAndSeen,
 }
 
 pub(super) fn parse_files_with_cache(
@@ -76,6 +87,7 @@ pub(super) fn parse_files_with_cache(
         cache_enabled,
         cache_path,
         sort_events,
+        scope,
     } = config;
     let stats = Arc::new(ParseStatsAtomic::default());
     stats.files_discovered.store(files.len(), Ordering::Relaxed);
@@ -418,7 +430,7 @@ pub(super) fn parse_files_with_cache(
         // Skip eviction when every pre-existing meta key matched in `files` (no deletions possible).
         let all_meta_present =
             use_meta && matched_meta_keys.load(Ordering::Relaxed) == pre_update_meta_len;
-        if !all_meta_present {
+        if !all_meta_present && scope != Scope::RestAndSeen {
             // Evict entries for files no longer present — but ONLY under roots this
             // run actually scanned.
             let seen_cache_keys: HashSet<String> = files
@@ -453,6 +465,23 @@ pub(super) fn parse_files_with_cache(
         }
     }
 
+    let mut seen = Vec::new();
+    if scope != Scope::All {
+        let mut rates = CachedHydrationRateCache::new(&pricing);
+        seen.extend(
+            internal_events
+                .iter()
+                .filter(|item| item.event.source == SourceKind::Claude)
+                .map(|item| super::settled::Seen {
+                    file_path: item.event.file_path.clone(),
+                    request: item.dedupe_hash,
+                    unknown_price: rates
+                        .estimate(&item.event.model, item.event.usage, item.pricing_ctx)
+                        .is_none(),
+                }),
+        );
+    }
+
     // Cross-file deduplication for Claude (handles resumed/forked transcripts deterministically
     // keeping each request's final snapshot) and Grok (if prompt copies exist across files).
     if files.iter().any(|file| file.source == SourceKind::Claude) {
@@ -484,6 +513,7 @@ pub(super) fn parse_files_with_cache(
             pricing,
         },
         cache_dirty,
+        seen,
     }
 }
 
@@ -639,6 +669,7 @@ impl LiveUsageRuntime {
                 cache_enabled: self.cache_enabled,
                 cache_path: self.cache_path.as_deref(),
                 sort_events: false,
+                scope: Scope::All,
             },
         );
         self.cache_dirty |= parsed.cache_dirty;
@@ -731,7 +762,7 @@ pub(super) async fn load_usage_with_options(
     let (pricing_res, blocking_res) = tokio::join!(pricing_fut, discovery_and_meta_fut);
     let pricing = Arc::new(pricing_res?);
     let (files, mut cache_store, cache_path) = blocking_res?;
-    finish_load_usage(
+    Ok(finish_load_usage(
         &files,
         &mut cache_store,
         filter,
@@ -742,7 +773,9 @@ pub(super) async fn load_usage_with_options(
         cache_path.as_deref(),
         rebuild_cache,
         options.sort_events,
+        Scope::All,
     )
+    .loaded)
 }
 
 pub(super) async fn load_usage_from_discovered(
@@ -774,7 +807,7 @@ pub(super) async fn load_usage_from_discovered(
     let (pricing_res, cache_res) = tokio::join!(pricing_fut, meta_fut);
     let pricing = Arc::new(pricing_res?);
     let mut cache_store = cache_res?;
-    finish_load_usage(
+    Ok(finish_load_usage(
         files,
         &mut cache_store,
         filter,
@@ -785,7 +818,9 @@ pub(super) async fn load_usage_from_discovered(
         cache_path.as_deref(),
         rebuild_cache,
         sort_events,
+        Scope::All,
     )
+    .loaded)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -800,7 +835,8 @@ fn finish_load_usage(
     cache_path: Option<&Path>,
     rebuild_cache: bool,
     sort_events: bool,
-) -> Result<LoadedUsage> {
+    scope: Scope,
+) -> ParsedUsageOutput {
     let parsed = parse_files_with_cache(
         files,
         cache_store,
@@ -812,6 +848,7 @@ fn finish_load_usage(
             cache_enabled,
             cache_path,
             sort_events,
+            scope,
         },
     );
     if cache_enabled
@@ -821,7 +858,119 @@ fn finish_load_usage(
         save_incremental_cache(path, cache_store);
     }
 
-    Ok(parsed.loaded)
+    parsed
+}
+
+/// Loads usage for a report that only needs sums per day. Finished logs come from
+/// [`super::settled`] where possible, as one event per day, model, session and project.
+pub(super) async fn load_usage_by_day(
+    common: &CommonArgs,
+    timezone: &TimeZoneMode,
+) -> Result<LoadedUsage> {
+    let filter = parse_common_filter(common)?;
+    let filtered = filter.since.is_some() || filter.until.is_some();
+    let cache_path = incremental_cache_path();
+    if filtered || common.no_incremental_cache || cache_path.is_none() {
+        return load_usage_unsorted(common, timezone).await;
+    }
+    let sources = build_sources(common).await?;
+    if sources.is_empty() {
+        return load_usage_unsorted(common, timezone).await;
+    }
+    let ignore_rules = PathIgnoreRules::from_common(common);
+    let files_fut = tokio::task::spawn_blocking(move || {
+        let files = discover_files(&sources, &ignore_rules, filter);
+        let marks = super::settled::marks(&files);
+        (files, marks)
+    });
+    let pricing_fut = load_pricing(common.pricing_file.as_deref(), common.offline);
+    let (pricing, files) = tokio::join!(pricing_fut, files_fut);
+    let (files, marks) = files?;
+    Ok(usage_by_day(
+        &files,
+        &marks,
+        cache_path.as_deref().unwrap_or(Path::new("")),
+        timezone,
+        Arc::new(pricing?),
+        worker_count_from_common(common),
+        common.rebuild_cache,
+        Utc::now().timestamp(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn usage_by_day(
+    files: &[DiscoveredFile],
+    marks: &[super::settled::Mark],
+    cache_path: &Path,
+    timezone: &TimeZoneMode,
+    pricing: Arc<PricingTable>,
+    worker_count: usize,
+    rebuild_cache: bool,
+    now_secs: i64,
+) -> LoadedUsage {
+    use super::settled::Settled;
+
+    let pricing_key = cache_schema_key();
+    let place = Settled::place(cache_path, files, timezone);
+    let run = |files: &[DiscoveredFile], store: &mut IncrementalCacheStore, scope: Scope| {
+        finish_load_usage(
+            files,
+            store,
+            DateFilter::default(),
+            timezone,
+            pricing.clone(),
+            worker_count,
+            true,
+            Some(cache_path),
+            rebuild_cache,
+            false,
+            scope,
+        )
+    };
+
+    if !rebuild_cache
+        && let Some(place) = &place
+        && let Some(settled) = Settled::load(place)
+        && let Some(rest) = settled.rest(files, marks, now_secs)
+        && settled.same_prices(&pricing)
+    {
+        let mut store = load_incremental_cache_meta_for(cache_path, &pricing_key, &rest);
+        let mut parsed = run(&rest, &mut store, Scope::RestAndSeen);
+        if !settled.is_repeated_by(&parsed.seen) {
+            settled.add_to(&mut parsed.loaded.events, &mut parsed.loaded.stats);
+            return parsed.loaded;
+        }
+    }
+
+    let mut store = if rebuild_cache {
+        IncrementalCacheStore::new(pricing_key)
+    } else {
+        load_incremental_cache_meta(cache_path, &pricing_key)
+    };
+    let parsed = run(files, &mut store, Scope::AllAndSeen);
+    // A log that couldn't be opened may open next time, without looking any different.
+    if let Some(place) = &place {
+        let settled = (parsed.loaded.stats.files_open_failed == 0)
+            .then(|| {
+                Settled::build(
+                    files,
+                    marks,
+                    &parsed.seen,
+                    &parsed.loaded.events,
+                    &store.meta,
+                    &pricing,
+                    timezone,
+                    now_secs,
+                )
+            })
+            .flatten();
+        match settled {
+            Some(settled) => settled.save(place),
+            None => drop(std::fs::remove_file(place)),
+        }
+    }
+    parsed.loaded
 }
 
 pub(super) async fn build_sources(common: &CommonArgs) -> Result<Vec<SourceConfig>> {
@@ -5240,6 +5389,67 @@ pub(super) fn load_incremental_cache_meta(path: &Path, pricing_key: &str) -> Inc
     })
 }
 
+fn meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFileMeta> {
+    Ok(CachedFileMeta {
+        fingerprint: FileFingerprint {
+            size: row.get::<_, i64>(1)?.max(0) as u64,
+            modified_unix_secs: row.get(2)?,
+            modified_unix_nanos: row.get::<_, i64>(3)?.max(0) as u32,
+        },
+        min_ts_ms: row.get(5)?,
+        max_ts_ms: row.get(6)?,
+        parsed_offset: row.get::<_, i64>(4)?.max(0) as u64,
+        stats: CachedFileStats {
+            lines_total: row.get::<_, i64>(7)?.max(0) as usize,
+            lines_invalid_json: row.get::<_, i64>(8)?.max(0) as usize,
+            lines_missing_usage: row.get::<_, i64>(9)?.max(0) as usize,
+            lines_unknown_pricing: 0,
+        },
+    })
+}
+
+/// Like [`load_incremental_cache_meta`], but looks up only `files` when they are few.
+fn load_incremental_cache_meta_for(
+    path: &Path,
+    pricing_key: &str,
+    files: &[DiscoveredFile],
+) -> IncrementalCacheStore {
+    let few = || -> rusqlite::Result<Option<IncrementalCacheStore>> {
+        let conn = open_cache_db_readonly(path)?;
+        if cache_meta_get(&conn, "version")?.as_deref()
+            != Some(&INCREMENTAL_CACHE_VERSION.to_string())
+            || cache_meta_get(&conn, "pricing_key")?.as_deref() != Some(pricing_key)
+        {
+            return Ok(None);
+        }
+        let mut store = IncrementalCacheStore::new(pricing_key.to_string());
+        store.meta_only = true;
+        store.full_rewrite = false;
+        let mut stmt = conn.prepare(
+            "SELECT cache_key, size, mtime_secs, mtime_nanos, parsed_offset,
+                    min_ts_ms, max_ts_ms, lines_total, lines_invalid_json, lines_missing_usage
+             FROM files_v5 WHERE cache_key = ?1",
+        )?;
+        for file in files {
+            let key = cache_file_key(&file.path);
+            match stmt.query_row(params![&key], meta_from_row) {
+                Ok(meta) => {
+                    store.meta.insert(key, meta);
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(Some(store))
+    };
+    if files.len() <= 2048
+        && let Ok(Some(store)) = few()
+    {
+        return store;
+    }
+    load_incremental_cache_meta(path, pricing_key)
+}
+
 fn load_incremental_cache_meta_inner(
     path: &Path,
     pricing_key: &str,
@@ -5270,25 +5480,7 @@ fn load_incremental_cache_meta_inner(
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
-            meta.insert(
-                key,
-                CachedFileMeta {
-                    fingerprint: FileFingerprint {
-                        size: row.get::<_, i64>(1)?.max(0) as u64,
-                        modified_unix_secs: row.get(2)?,
-                        modified_unix_nanos: row.get::<_, i64>(3)?.max(0) as u32,
-                    },
-                    min_ts_ms: row.get(5)?,
-                    max_ts_ms: row.get(6)?,
-                    parsed_offset: row.get::<_, i64>(4)?.max(0) as u64,
-                    stats: CachedFileStats {
-                        lines_total: row.get::<_, i64>(7)?.max(0) as usize,
-                        lines_invalid_json: row.get::<_, i64>(8)?.max(0) as usize,
-                        lines_missing_usage: row.get::<_, i64>(9)?.max(0) as usize,
-                        lines_unknown_pricing: 0,
-                    },
-                },
-            );
+            meta.insert(key, meta_from_row(row)?);
         }
     }
 
@@ -6220,6 +6412,7 @@ mod cache_tests {
                 cache_enabled: false,
                 cache_path: None,
                 sort_events: true,
+                scope: Scope::All,
             },
         );
         assert_eq!(out.loaded.events.len(), 2);
@@ -6257,6 +6450,7 @@ mod cache_tests {
             cache_enabled: true,
             cache_path: None,
             sort_events: true,
+            scope: Scope::All,
         };
         let out = parse_files_with_cache(&files, store, config);
         let events = &out.loaded.events;
@@ -6267,6 +6461,143 @@ mod cache_tests {
         format!(
             r#"{{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-opus-5-5","usage":{{"input_tokens":1,"output_tokens":{output}}}}}}}"#
         )
+    }
+
+    #[test]
+    fn remembered_days_always_match_a_fresh_count() {
+        use super::super::settled::{Settled, marks};
+        type Sums = BTreeMap<(NaiveDate, String, String), (u64, u64, u64)>;
+
+        let root = std::env::temp_dir().join(format!("tu-days-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let logs = root.join("projects/p");
+        std::fs::create_dir_all(&logs).unwrap();
+        let cache = root.join("parse-cache-v4.db");
+        let now = Utc::now().timestamp();
+        let line = |id: u32, day: u32| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-11-{day:02}T22:30:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-opus-{}","usage":{{"input_tokens":{id},"cache_read_input_tokens":1000,"output_tokens":{}}}}}}}"#,
+                id % 2 + 4,
+                id * 10
+            ) + "\n"
+        };
+        let write = |name: &str, text: &str, old: bool| {
+            let path = logs.join(name);
+            std::fs::write(&path, text).unwrap();
+            if old {
+                let time = UNIX_EPOCH + Duration::from_secs(now as u64 - 3 * 86_400);
+                let file = File::options().write(true).open(&path).unwrap();
+                file.set_modified(time).unwrap();
+            }
+        };
+        // Runs as a report does, compares with a fresh count, and says if the sums could be used.
+        let check = |what: &str, pricing: &PricingTable, zone: &TimeZoneMode| -> bool {
+            let mut paths: Vec<PathBuf> = std::fs::read_dir(&logs)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            paths.sort();
+            let files: Vec<DiscoveredFile> = paths
+                .into_iter()
+                .map(|path| DiscoveredFile {
+                    source: SourceKind::Claude,
+                    root: root.join("projects"),
+                    path,
+                })
+                .collect();
+            let sums = |loaded: &LoadedUsage| {
+                let mut sums = Sums::new();
+                let mut days = LocalDayCache::new(zone);
+                for event in &loaded.events {
+                    let key = (
+                        days.date_of(event.timestamp),
+                        event.model.to_string(),
+                        event.session.to_string(),
+                    );
+                    let sum = sums.entry(key).or_default();
+                    sum.0 += event.usage.input_tokens;
+                    sum.1 += event.usage.total_tokens();
+                    sum.2 += (event.usage.cost_usd * 1e9).round() as u64;
+                }
+                (sums, format!("{:?}", loaded.stats))
+            };
+            let marks = marks(&files);
+            let pricing = Arc::new(pricing.clone());
+            let place = Settled::place(&cache, &files, zone).unwrap();
+            let usable = Settled::load(&place).is_some_and(|settled| {
+                settled.same_prices(&pricing) && settled.rest(&files, &marks, now).is_some()
+            });
+            let run = || usage_by_day(&files, &marks, &cache, zone, pricing.clone(), 2, false, now);
+            let fresh = parse_files_with_cache(
+                &files,
+                &mut IncrementalCacheStore::new("pk".into()),
+                ParseFilesConfig {
+                    filter: DateFilter::default(),
+                    timezone: zone,
+                    pricing: pricing.clone(),
+                    worker_count: 2,
+                    cache_enabled: false,
+                    cache_path: None,
+                    sort_events: false,
+                    scope: Scope::All,
+                },
+            );
+            let want = sums(&fresh.loaded);
+            assert_eq!(sums(&run()), want, "{what}");
+            assert_eq!(sums(&run()), want, "{what}, once more");
+            usable
+        };
+
+        let price = |output: f64| {
+            let mut table = PricingTable::default();
+            for model in ["claude-opus-4", "claude-opus-5"] {
+                let rate = PricingRate {
+                    output_per_million: output,
+                    ..PricingRate::default()
+                };
+                table.exact.insert(model.to_string(), rate);
+            }
+            table
+        };
+        let (cheap, dear, utc) = (price(10.0), price(20.0), TimeZoneMode::Utc);
+        let tokyo = TimeZoneMode::Named(chrono_tz::Asia::Tokyo);
+
+        write("a.jsonl", &(line(1, 1) + &line(2, 2)), true);
+        write("b.jsonl", &(line(2, 2) + &line(3, 2)), true);
+        write("e.jsonl", &(line(20, 3) + &line(21, 3)), true);
+        assert!(!check("first run", &cheap, &utc));
+        assert!(check("nothing new", &cheap, &utc));
+        write("c.jsonl", &line(9, 4), false);
+        assert!(check("a new log", &cheap, &utc));
+        write("d.jsonl", &(line(1, 1) + &line(10, 4)), false);
+        check("a new log that repeats a settled request", &cheap, &utc);
+        assert!(check("the same, sums made again", &cheap, &utc));
+        write(
+            "e.jsonl",
+            &(line(20, 3) + &line(21, 3) + &line(22, 4)),
+            false,
+        );
+        assert!(!check("a settled log grew", &cheap, &utc));
+        write("e.jsonl", &(line(20, 3) + &line(23, 3)), true);
+        check("a log changed and is old again", &cheap, &utc);
+        write("f.jsonl", &line(30, 5), true);
+        check("another old log", &cheap, &utc);
+        assert!(!check("other prices", &dear, &utc));
+        assert!(!check("another time zone", &dear, &tokyo));
+        assert!(check("back in the first one", &dear, &utc));
+        std::fs::remove_file(logs.join("e.jsonl")).unwrap();
+        assert!(!check("a settled log is gone", &dear, &utc));
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "bin") {
+                let mut data = std::fs::read(&path).unwrap();
+                let middle = data.len() / 2;
+                data[middle] ^= 1;
+                std::fs::write(&path, data).unwrap();
+            }
+        }
+        assert!(!check("a damaged file", &dear, &utc));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6314,6 +6645,7 @@ mod cache_tests {
                 cache_enabled: true,
                 cache_path: Some(&db),
                 sort_events: true,
+                scope: Scope::All,
             };
             let out = parse_files_with_cache(&files, store, config);
             let events = &out.loaded.events;
@@ -6607,6 +6939,7 @@ mod cache_tests {
                 cache_enabled: true,
                 cache_path: Some(&path),
                 sort_events: true,
+                scope: Scope::All,
             },
         );
         assert_eq!(out.loaded.events.len(), 1);

@@ -31,8 +31,8 @@ use super::official::{
     select_antigravity_models,
 };
 use super::parsing::{
-    build_sources, discover_files, incremental_cache_stats, load_usage, load_usage_from_discovered,
-    load_usage_unsorted,
+    build_sources, discover_files, incremental_cache_stats, load_usage, load_usage_by_day,
+    load_usage_from_discovered, load_usage_unsorted,
 };
 #[cfg(feature = "cli")]
 use super::statusline::{format_reset_timestamp, format_time_until_reset_short};
@@ -1181,7 +1181,11 @@ async fn collect_calendar_report(
     start_of_week: WeekStart,
 ) -> Result<DailyReport> {
     let tz = parse_timezone_mode(common.timezone.as_deref())?;
-    let mut loaded = load_usage_unsorted(common, &tz).await?;
+    let mut loaded = if activity_enabled(common) {
+        load_usage_unsorted(common, &tz).await?
+    } else {
+        load_usage_by_day(common, &tz).await?
+    };
     let instances = period == ReportPeriod::Daily && instances;
     if period == ReportPeriod::Daily
         && let Some(project) = project
