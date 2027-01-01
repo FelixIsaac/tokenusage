@@ -1527,6 +1527,14 @@ fn dedupe_claude_events(events: &mut Vec<InternalEvent>, pricing: &PricingTable)
         };
         if let Some(&idx) = seen.get(&hash) {
             let held = &mut out[idx];
+            // A resumed or forked session copies requests into its own log. Credit each to the same
+            // log every time, whichever was read first.
+            if item.event.file_path < held.event.file_path {
+                held.event.file_path = item.event.file_path;
+                held.event.session = item.event.session;
+                held.event.project = item.event.project;
+            }
+            held.event.timestamp = held.event.timestamp.min(item.event.timestamp);
             let mut changed = merge_claude_snapshot(
                 &mut held.event.usage,
                 &mut held.pricing_ctx.cache_creation_1h_tokens,

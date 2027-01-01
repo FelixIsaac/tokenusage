@@ -562,13 +562,12 @@ pub(crate) fn build_wrapped_bundle(opts: WrappedBuildOptions<'_>) -> WrappedBund
         totals.cache_read_input_tokens + totals.cache_creation_input_tokens,
         totals.total_tokens,
     );
-    let reuse_ratio = insights.cache_reuse_ratio.unwrap_or_else(|| {
-        if totals.cache_creation_input_tokens > 0 {
-            totals.cache_read_input_tokens as f64 / totals.cache_creation_input_tokens as f64
-        } else {
-            0.0
-        }
-    });
+    let writes = totals.cache_creation_input_tokens;
+    let reuse_ratio = match insights.cache_reuse_ratio {
+        Some(ratio) => ratio,
+        None if writes > 0 => totals.cache_read_input_tokens as f64 / writes as f64,
+        None => 0.0,
+    };
     let savings_usd = insights
         .cache_savings_usd
         .unwrap_or_else(|| estimate_fallback_cache_savings(&totals));

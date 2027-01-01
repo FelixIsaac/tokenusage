@@ -233,7 +233,7 @@ impl ReportTrend {
 }
 
 pub(crate) fn relative_change_pct(previous: f64, difference: f64) -> Option<f64> {
-    (previous > 0.0).then(|| (difference / previous) * 100.0)
+    (previous > 0.0).then_some((difference / previous) * 100.0)
 }
 
 pub(crate) fn token_change_pct(previous: u64, latest: u64) -> Option<f64> {
@@ -432,12 +432,12 @@ fn cache_hit_pct(totals: &TokenCounts) -> Option<f64> {
 
 fn cache_reuse_ratio(totals: &TokenCounts) -> Option<f64> {
     let writes = totals.cache_creation_input_tokens;
-    (writes > 0).then(|| totals.cache_read_input_tokens as f64 / writes as f64)
+    (writes > 0).then_some(totals.cache_read_input_tokens as f64 / writes as f64)
 }
 
 fn cost_per_mtoken(totals: &TokenCounts) -> Option<f64> {
     (totals.total_tokens > 0 && totals.cost_usd > 0.0)
-        .then(|| totals.cost_usd / (totals.total_tokens as f64 / 1_000_000.0))
+        .then_some(totals.cost_usd / (totals.total_tokens as f64 / 1_000_000.0))
 }
 
 /// Source whose cost share most exceeds its token share. The render layer

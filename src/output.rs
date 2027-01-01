@@ -586,12 +586,10 @@ fn top_token_contributor(
     let (label, counts) = breakdown
         .iter()
         .max_by_key(|(_, counts)| counts.total_tokens)?;
-    (counts.total_tokens > 0 && total_tokens > 0).then(|| {
-        (
-            label.as_str(),
-            counts.total_tokens as f64 / total_tokens as f64 * 100.0,
-        )
-    })
+    (counts.total_tokens > 0 && total_tokens > 0).then_some((
+        label.as_str(),
+        counts.total_tokens as f64 / total_tokens as f64 * 100.0,
+    ))
 }
 
 fn trend_change(change: Option<f64>, unit: &str, precision: usize) -> String {
