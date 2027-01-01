@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.15.1] - 2027-01-01
+
+Upgrading rebuilds the parse cache once.
+
+### Fixed
+- **Refused attempts are counted:** When one Claude model refuses partway and another finishes the answer, both are billed, but only the second was counted. The first now appears under its own model. Attempts refused before any output stay out: only some of them are billed, and the logs rarely say which.
+
+### Changed
+- **Site and marketing texts** no longer claim to be 214x faster than ccusage. That compared versions from early 2026. They now give the times measured for 1.15.0.
+
 ## [1.15.0] - 2027-01-01
 
 Upgrading rebuilds the parse cache once. With many logs the first run takes longer and shows how far it is. Recorded days in `history.db` are kept as they are, so a day that an older version counted too high stays too high there; `--no-history-db` shows what the logs say.

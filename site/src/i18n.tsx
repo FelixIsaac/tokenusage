@@ -52,10 +52,10 @@ const EN_MESSAGES = {
     installLead: "One line, then run",
     tags: {
       faster: {
-        label: "214x Faster",
+        label: "Fast on big logs",
         title: "Rust-native speed",
         details: [
-          "214x faster than ccusage on real-world logs",
+          "0.1 s for 19,609 logs (4.3 GB) already read once",
           "Zero-copy JSONL parsing pipeline",
           "Sub-second results on 100k+ log entries",
         ],
@@ -106,8 +106,8 @@ const EN_MESSAGES = {
     },
   },
   metrics: [
-    { value: "0.08s", label: "Warm run on 1,521-file, 2.2 GB Claude log set" },
-    { value: "214x", label: "0.08s vs 17.15s, Rust + parallel scan + caching" },
+    { value: "0.1s", label: "Repeat run on 19,609 Claude logs, 4.3 GB" },
+    { value: "Only changes", label: "New and changed logs are read, everything else is remembered" },
     { value: "3 sources", label: "Codex, Claude, and Antigravity in one merged view" },
     { value: "100% local", label: "Logs stay on your machine. Only pricing metadata is fetched." },
   ],
@@ -269,10 +269,10 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       installLead: "Une ligne, puis lancez",
       tags: {
         faster: {
-          label: "214x Plus Rapide",
+          label: "Rapide sur de gros logs",
           title: "Vitesse native Rust",
           details: [
-            "214x plus rapide que ccusage sur des logs reels",
+            "0,1 s pour 19 609 logs (4,3 Go) deja lus une fois",
             "Pipeline JSONL zero-copy",
             "Resultats en moins d'une seconde sur plus de 100k lignes",
           ],
@@ -323,8 +323,8 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     metrics: [
-      { value: "0.08s", label: "Execution a chaud sur 1 521 fichiers et 2,2 Go de logs Claude" },
-      { value: "214x", label: "0,08s contre 17,15s, Rust + scan parallele + cache" },
+      { value: "0,1 s", label: "Nouvelle execution sur 19 609 logs Claude, 4,3 Go" },
+      { value: "Le nouveau", label: "Seuls les logs nouveaux ou modifies sont lus, le reste est memorise" },
       { value: "3 sources", label: "Codex, Claude et Antigravity dans une vue fusionnee" },
       { value: "100% local", label: "Les logs restent sur votre machine. Seules les metadonnees de prix sont telechargees." },
     ],
@@ -445,10 +445,10 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       installLead: "Una linea y luego ejecuta",
       tags: {
         faster: {
-          label: "214x Mas Rapido",
+          label: "Rapido con muchos logs",
           title: "Velocidad nativa en Rust",
           details: [
-            "214x mas rapido que ccusage en logs reales",
+            "0,1 s para 19.609 logs (4,3 GB) ya leidos una vez",
             "Pipeline JSONL zero-copy",
             "Resultados en menos de un segundo con mas de 100k entradas",
           ],
@@ -499,8 +499,8 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     metrics: [
-      { value: "0.08s", label: "Ejecucion en caliente sobre 1.521 archivos y 2,2 GB de logs de Claude" },
-      { value: "214x", label: "0,08s frente a 17,15s, Rust + escaneo paralelo + cache" },
+      { value: "0,1 s", label: "Ejecucion repetida sobre 19.609 logs de Claude, 4,3 GB" },
+      { value: "Solo lo nuevo", label: "Solo se leen los logs nuevos o modificados, el resto se recuerda" },
       { value: "3 sources", label: "Codex, Claude y Antigravity en una sola vista combinada" },
       { value: "100% local", label: "Los logs se quedan en tu maquina. Solo se obtienen metadatos de precios." },
     ],
@@ -621,10 +621,10 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       installLead: "Eine Zeile, dann starte",
       tags: {
         faster: {
-          label: "214x Schneller",
+          label: "Schnell bei vielen Logs",
           title: "Rust-native Geschwindigkeit",
           details: [
-            "214x schneller als ccusage bei echten Logs",
+            "0,1 s fur 19.609 Logs (4,3 GB), die schon einmal gelesen wurden",
             "Zero-copy JSONL-Pipeline",
             "Ergebnisse in unter einer Sekunde bei uber 100k Eintragen",
           ],
@@ -675,8 +675,8 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     metrics: [
-      { value: "0.08s", label: "Warmer Lauf auf einem Claude-Logsatz mit 1.521 Dateien und 2,2 GB" },
-      { value: "214x", label: "0,08s statt 17,15s, Rust + paralleler Scan + Caching" },
+      { value: "0,1 s", label: "Erneuter Lauf uber 19.609 Claude-Logs, 4,3 GB" },
+      { value: "Nur Neues", label: "Nur neue und geanderte Logs werden gelesen, der Rest bleibt gemerkt" },
       { value: "3 Quellen", label: "Codex, Claude und Antigravity in einer zusammengefuhrten Ansicht" },
       { value: "100% lokal", label: "Logs bleiben auf deinem Rechner. Nur Preismetadaten werden geladen." },
     ],
@@ -797,10 +797,10 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       installLead: "一行安装，然后运行",
       tags: {
         faster: {
-          label: "214x 更快",
+          label: "海量日志也很快",
           title: "Rust 原生速度",
           details: [
-            "真实日志下比 ccusage 快 214 倍",
+            "19,609 个已读过的日志（4.3 GB）仅需 0.1 秒",
             "Zero-copy JSONL 解析管线",
             "10 万条以上日志也能亚秒级返回",
           ],
@@ -851,8 +851,8 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     metrics: [
-      { value: "0.08s", label: "在包含 1,521 个文件、2.2 GB 的 Claude 日志集上热启动仅需 0.08 秒" },
-      { value: "214x", label: "0.08 秒对比 17.15 秒，来自 Rust + 并行扫描 + 缓存" },
+      { value: "0.1s", label: "再次运行，19,609 个 Claude 日志，共 4.3 GB" },
+      { value: "只读变化", label: "只读取新增和改动的日志，其余直接沿用" },
       { value: "3 个来源", label: "Codex、Claude 和 Antigravity 汇总到一个视图" },
       { value: "100% 本地", label: "日志保留在你的机器上。仅会拉取价格元数据。" },
     ],
@@ -973,10 +973,10 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       installLead: "1 行で入れて、そのまま実行",
       tags: {
         faster: {
-          label: "214倍高速",
+          label: "大量のログでも高速",
           title: "Rust ネイティブ速度",
           details: [
-            "実ログで ccusage より 214 倍高速",
+            "一度読んだ 19,609 件のログ（4.3 GB）なら 0.1 秒",
             "Zero-copy JSONL パイプライン",
             "10 万件超でも 1 秒未満で結果を返す",
           ],
@@ -1027,8 +1027,8 @@ const TRANSLATIONS: Record<Locale, Messages> = {
       },
     },
     metrics: [
-      { value: "0.08s", label: "1,521 ファイル、2.2 GB の Claude ログでもウォーム実行は 0.08 秒" },
-      { value: "214x", label: "0.08 秒 vs 17.15 秒、Rust + 並列スキャン + キャッシュ" },
+      { value: "0.1s", label: "2 回目以降の実行、Claude ログ 19,609 件、4.3 GB" },
+      { value: "差分だけ", label: "新しいログと変わったログだけを読み、残りは記憶" },
       { value: "3 ソース", label: "Codex、Claude、Antigravity を 1 つのビューに統合" },
       { value: "100% ローカル", label: "ログは手元に残ります。取得するのは価格メタデータだけです。" },
     ],

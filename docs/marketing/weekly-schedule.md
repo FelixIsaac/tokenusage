@@ -5,7 +5,7 @@
 | Day | Platform | Action | Template |
 |---|---|---|---|
 | W3 Mon | Twitter/X | Launch tweet | [A1](content-templates.md#a1--launch-post) |
-| W3 Tue | Reddit r/ClaudeAI | "How I track Claude costs locally in 0.08s" | [B1](content-templates.md#b1--rclaudeai) |
+| W3 Tue | Reddit r/ClaudeAI | "How I track Claude costs locally in 0.1 s" | [B1](content-templates.md#b1--rclaudeai) |
 | W3 Wed | V2EX | Launch post in Chinese | [C1](content-templates.md#c1--launch-post) |
 | W3 Thu | Twitter/X | Benchmark comparison post | [A2](content-templates.md#a2--benchmark-post) |
 | W3 Fri | Reddit r/rust + Rust Forum | Project share + cross-post | [B2](content-templates.md#b2--rrust) |
@@ -50,7 +50,7 @@
 
 ## Show HN Checklist
 
-- [ ] Title: "Show HN: tokenusage - Track Codex + Claude Code costs locally, 214x faster (Rust)"
+- [ ] Title: "Show HN: tokenusage - Track Codex + Claude Code costs locally, in 0.1 s (Rust)"
 - [ ] Post on weekday, US Pacific 8-9 AM
 - [ ] Simultaneously share HN link on Twitter
 - [ ] Reply to every HN comment within 2 hours
