@@ -1,0 +1,19 @@
+# Temporary, for this branch only: a Mac build to measure. Removed before merging.
+name: Try build
+on:
+  push:
+    branches: [felix/remember-days]
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --lib cache_tests
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tu-mac
+          path: target/release/tu
+          retention-days: 2

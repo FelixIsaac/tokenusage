@@ -123,6 +123,7 @@ pub(crate) async fn run_top(args: TopArgs) -> Result<()> {
                     cache_enabled: rt.cache_enabled,
                     cache_path: rt.cache_path.as_deref(),
                     sort_events: false,
+                    scope: super::parsing::Scope::All,
                 },
             );
             if parsed.cache_dirty {
