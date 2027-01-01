@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file.
 
+## [1.15.2] - 2027-01-02
+
+### Fixed
+- **Saved days that didn't add up:** For days in `history.db`, each column kept the highest number any run had seen, so a day could mix several runs and its columns didn't add up to its total. Now all columns come from the run that saw the most tokens. Days that are already uneven are replaced when a run sees at least as many tokens as were saved; where the old logs are gone, they stay as they are. Totals don't change, and reports limited to one tool (`tu claude`) were never affected.
+
 ## [1.15.1] - 2027-01-01
 
 Upgrading rebuilds the parse cache once.
