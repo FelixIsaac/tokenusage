@@ -6,8 +6,11 @@ pub(crate) mod commands;
 #[cfg(feature = "cli")]
 mod display;
 pub mod history;
+#[cfg(unix)]
+mod listing;
 #[cfg(feature = "cli")]
 mod live;
+mod log_lines;
 #[cfg(feature = "cli")]
 mod membership;
 mod official;
@@ -59,6 +62,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike, Utc};
 use chrono_tz::Tz;
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{CommonArgs, SortOrder, WeekStart};
@@ -122,8 +126,13 @@ impl TimeZoneMode {
 /// bounds check without calling `chrono::Local` (`localtime_r`) or IANA offset
 /// lookups per event. Days whose 24-hour boundary verification fails (e.g. DST
 /// transitions) fall through directly to [`TimeZoneMode::date_of`].
+///
+/// Days seen before are kept too: events from thousands of logs jump back and forth between days,
+/// and `localtime_r` answers only one thread at a time.
 pub(crate) struct LocalDayCache<'a> {
     tz: &'a TimeZoneMode,
+    /// Verified days as (start, end, day), by each UTC day number they touch.
+    seen: HashMap<i64, Vec<(i64, i64, NaiveDate)>>,
     cached_start_secs: i64,
     cached_end_secs: i64,
     cached_day: NaiveDate,
@@ -133,6 +142,7 @@ impl<'a> LocalDayCache<'a> {
     pub(crate) fn new(tz: &'a TimeZoneMode) -> Self {
         Self {
             tz,
+            seen: HashMap::new(),
             // Inverted bounds force a miss on the first call.
             cached_start_secs: 1,
             cached_end_secs: 0,
@@ -174,6 +184,16 @@ impl<'a> LocalDayCache<'a> {
     fn date_of_slow(&mut self, ts: DateTime<Utc>, secs: i64) -> NaiveDate {
         use chrono::Offset as _;
 
+        if let Some(&(start, end, day)) = self.seen.get(&secs.div_euclid(86_400)).and_then(|days| {
+            days.iter()
+                .find(|(start, end, _)| (*start..*end).contains(&secs))
+        }) {
+            self.cached_start_secs = start;
+            self.cached_end_secs = end;
+            self.cached_day = day;
+            return day;
+        }
+
         let day = self.tz.date_of(ts);
         let offset_secs = match self.tz {
             TimeZoneMode::Utc => return day,
@@ -198,26 +218,44 @@ impl<'a> LocalDayCache<'a> {
             self.cached_start_secs = start_secs;
             self.cached_end_secs = end_secs;
             self.cached_day = day;
+            let (first, last) = (
+                start_secs.div_euclid(86_400),
+                (end_secs - 1).div_euclid(86_400),
+            );
+            for utc_day in first..=last {
+                let days = self.seen.entry(utc_day).or_default();
+                days.push((start_secs, end_secs, day));
+            }
         }
 
         day
     }
 }
 
+/// Tells macOS that somebody is waiting for what this thread does, which keeps it on fast cores
+/// when the computer is busy. Does nothing elsewhere.
+pub(crate) fn waited_for_thread() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: sets the calling thread's own scheduling class and touches no memory.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct GroupAggregate {
     totals: UsageAccumulator,
-    by_model: HashMap<String, UsageAccumulator>,
-    by_source: HashMap<SourceKind, UsageAccumulator>,
-    models_by_source: HashMap<SourceKind, BTreeSet<String>>,
+    by_model: FxHashMap<Arc<str>, UsageAccumulator>,
+    by_source: FxHashMap<SourceKind, UsageAccumulator>,
+    models_by_source: FxHashMap<SourceKind, BTreeSet<String>>,
     last_activity: Option<DateTime<Utc>>,
-    project: Option<String>,
+    project: Option<Arc<str>>,
 }
 
 impl GroupAggregate {
     fn add_event(&mut self, event: &UsageEvent) {
         self.totals.add(event.usage);
-        let model_totals = match self.by_model.get_mut(event.model.as_str()) {
+        let model_totals = match self.by_model.get_mut(&*event.model) {
             Some(totals) => totals,
             None => self.by_model.entry(event.model.clone()).or_default(),
         };
@@ -227,8 +265,8 @@ impl GroupAggregate {
             .or_default()
             .add(event.usage);
         let source_models = self.models_by_source.entry(event.source).or_default();
-        if !source_models.contains(event.model.as_str()) {
-            source_models.insert(event.model.clone());
+        if !source_models.contains(&*event.model) {
+            source_models.insert(event.model.to_string());
         }
 
         self.last_activity = match self.last_activity {
@@ -701,7 +739,9 @@ const DEFAULT_IGNORED_DIR_NAMES: &[&str] = &[
     ".venv",
     "venv",
 ];
-const INCREMENTAL_CACHE_VERSION: u32 = 5;
+// v6: duplicate Claude records keep one record's token split instead of a per-field max.
+// v7: entries end at the last whole line and carry a fingerprint of the bytes before it.
+const INCREMENTAL_CACHE_VERSION: u32 = 7;
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 const OPENROUTER_PRICING_CACHE_VERSION: u32 = 1;
 const OPENROUTER_PRICING_CACHE_TTL_SECS: u64 = 6 * 60 * 60;
@@ -723,6 +763,12 @@ enum TokenLimitMode {
 struct PathIgnoreRules {
     ignored_dir_names: HashSet<String>,
     path_fragments: Vec<String>,
+    /// Where the names found in each folder are remembered; `None` lists everything every time.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    listing_dir: Option<PathBuf>,
+    /// List every folder again and replace what was remembered.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    relist: bool,
 }
 
 impl PathIgnoreRules {
@@ -745,6 +791,14 @@ impl PathIgnoreRules {
         Self {
             ignored_dir_names,
             path_fragments,
+            relist: common.rebuild_cache,
+            listing_dir: (!common.no_incremental_cache)
+                .then(|| {
+                    parsing::incremental_cache_path()?
+                        .parent()
+                        .map(Path::to_path_buf)
+                })
+                .flatten(),
         }
     }
 
@@ -788,14 +842,14 @@ const fn default_model_calls() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedUsageEvent {
     timestamp: DateTime<Utc>,
-    model: String,
+    model: Arc<str>,
     usage: UsageAccumulator,
     #[serde(default)]
-    session: Option<String>,
+    session: Option<Arc<str>>,
     #[serde(default)]
-    project: Option<String>,
+    project: Option<Arc<str>>,
     #[serde(default)]
-    file_path: Option<String>,
+    file_path: Option<Arc<str>>,
     #[serde(default)]
     cache_creation_1h_tokens: u64,
     #[serde(default)]
@@ -812,7 +866,7 @@ impl Default for CachedUsageEvent {
     fn default() -> Self {
         Self {
             timestamp: DateTime::<Utc>::UNIX_EPOCH,
-            model: String::new(),
+            model: Arc::from(""),
             usage: UsageAccumulator::default(),
             session: None,
             project: None,
@@ -850,8 +904,12 @@ struct CachedFileEntry {
     fingerprint: FileFingerprint,
     stats: CachedFileStats,
     events: Vec<CachedUsageEvent>,
+    /// The end of the last whole line that was read.
     #[serde(default)]
     parsed_offset: u64,
+    /// Fingerprint of the bytes just before `parsed_offset`; see `log_lines::read_tail_mark`.
+    #[serde(default)]
+    tail_mark: u64,
     #[serde(default)]
     codex_last_model: Option<String>,
     #[serde(default)]
@@ -862,6 +920,8 @@ struct CachedFileEntry {
     codex_fork_anchor_ms: Option<i64>,
     #[serde(default)]
     codex_request_ledger_active: bool,
+    #[serde(default)]
+    codex_last_signature: Option<(u64, u64, u64, u64, u64)>,
 }
 
 impl Default for CachedFileEntry {
@@ -875,11 +935,13 @@ impl Default for CachedFileEntry {
             stats: CachedFileStats::default(),
             events: Vec::new(),
             parsed_offset: 0,
+            tail_mark: 0,
             codex_last_model: None,
             codex_last_totals: None,
             codex_service_tier: ServiceSpeed::Standard,
             codex_fork_anchor_ms: None,
             codex_request_ledger_active: false,
+            codex_last_signature: None,
         }
     }
 }
@@ -897,9 +959,9 @@ struct CachedFileMeta {
 struct IncrementalCacheStore {
     version: u32,
     pricing_key: String,
-    files: HashMap<String, CachedFileEntry>,
+    files: FxHashMap<String, CachedFileEntry>,
     #[serde(skip)]
-    meta: HashMap<String, CachedFileMeta>,
+    meta: FxHashMap<String, CachedFileMeta>,
     /// True when only `meta` was populated on load (lazy blob fetch mode).
     #[serde(skip)]
     meta_only: bool,
@@ -957,8 +1019,8 @@ impl IncrementalCacheStore {
         Self {
             version: INCREMENTAL_CACHE_VERSION,
             pricing_key,
-            files: HashMap::new(),
-            meta: HashMap::new(),
+            files: FxHashMap::default(),
+            meta: FxHashMap::default(),
             meta_only: false,
             changed: HashSet::new(),
             removed: HashSet::new(),
@@ -985,7 +1047,7 @@ struct FileParseJob {
 #[derive(Debug, Clone)]
 enum ParseStrategy {
     Full,
-    Incremental { base_cache: CachedFileEntry },
+    Incremental { base_cache: Box<CachedFileEntry> },
 }
 
 #[derive(Debug, Default)]
@@ -1082,13 +1144,13 @@ fn build_period_attribution<'events, 'keys>(
 ) -> HashMap<&'keys str, PeriodAttribution> {
     #[derive(Default)]
     struct AttributionAggregate<'a> {
-        by_source: HashMap<&'a str, u64>,
-        by_model: HashMap<&'a str, u64>,
-        by_project: HashMap<&'a str, u64>,
-        by_session: HashMap<&'a str, u64>,
+        by_source: FxHashMap<&'a str, u64>,
+        by_model: FxHashMap<&'a str, u64>,
+        by_project: FxHashMap<&'a str, u64>,
+        by_session: FxHashMap<&'a str, u64>,
     }
 
-    let mut grouped = HashMap::<&str, AttributionAggregate<'_>>::new();
+    let mut grouped = FxHashMap::<&str, AttributionAggregate<'_>>::default();
     for event in events {
         let Some(period_key) = key_fn(event) else {
             continue;
@@ -1153,7 +1215,7 @@ pub(crate) fn build_group_rows<'a, Key: Eq + std::hash::Hash>(
     mut key_fn: impl FnMut(&'a UsageEvent) -> Key,
     mut label_fn: impl FnMut(Key) -> String,
 ) -> Vec<DailyRow> {
-    let mut groups: HashMap<Key, GroupAggregate> = HashMap::new();
+    let mut groups: FxHashMap<Key, GroupAggregate> = FxHashMap::default();
     for event in events {
         let key = key_fn(event);
         groups.entry(key).or_default().add_event(event);
@@ -1167,7 +1229,7 @@ pub(crate) fn build_group_rows<'a, Key: Eq + std::hash::Hash>(
             models: agg
                 .by_model
                 .into_iter()
-                .map(|(model, totals)| (model, totals.to_counts()))
+                .map(|(model, totals)| (model.to_string(), totals.to_counts()))
                 .collect::<BTreeMap<_, _>>(),
             sources: agg
                 .by_source
@@ -1289,9 +1351,7 @@ fn format_u64(value: u64) -> String {
     out
 }
 
-fn format_usd(value: f64) -> String {
-    format!("${value:.2}")
-}
+use crate::types::format_usd;
 
 pub(crate) fn parse_common_filter(common: &CommonArgs) -> Result<DateFilter> {
     let filter = DateFilter {

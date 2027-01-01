@@ -69,7 +69,7 @@ pub(super) fn build_block_json_report(
                 models: agg
                     .by_model
                     .into_iter()
-                    .map(|(model, totals)| (model, totals.to_counts()))
+                    .map(|(model, totals)| (model.to_string(), totals.to_counts()))
                     .collect::<BTreeMap<_, _>>(),
                 percent_of_limit,
             };

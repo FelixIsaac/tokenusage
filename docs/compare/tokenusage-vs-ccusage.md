@@ -1,6 +1,6 @@
 # tokenusage vs ccusage
 
-**TL;DR:** tokenusage (`tu`) is a Rust-native alternative to ccusage that supports merged Codex + Claude + Antigravity tracking, runs 214x faster on warm cache, and works entirely locally.
+**TL;DR:** tokenusage (`tu`) is a Rust-native alternative to ccusage that supports merged Codex + Claude + Antigravity tracking, remembers what it has read, and works entirely locally.
 
 ## Feature Comparison
 
@@ -17,56 +17,21 @@
 | Shareable image cards | Yes (`tu img`) | No |
 | JSON output | Yes (`--json`) | Yes |
 | jq integration | Yes (`--jq`) | No |
-| Incremental cache | Yes | No |
+| Incremental cache | Yes | Not checked in current versions |
 | Offline mode | Yes (`--offline`) | No |
 | Custom pricing file | Yes | No |
 | Privacy (no log upload) | Yes | Yes |
-| Language | Rust | TypeScript |
-| Install size | ~15 MB binary | Node.js runtime + deps |
+| Language | Rust | See the ccusage repository |
 
-## Performance Benchmark
+## Speed
 
-Machine: Apple M3 Max, macOS 15.6.1
+Earlier versions of this page said 214x and 138x. Those numbers compared `tu` 1.11.2 with ccusage 18.0.8, and ccusage has become much faster since. There is no fair comparison with a current version yet, so this page makes no claim. For `tu` on its own, see [the benchmarks in the README](../../README.md#-performance-benchmarks).
 
-### Claude logs — 1,521 JSONL files, 2.2 GB
-
-| | `tu claude daily` | `bunx ccusage` | Speedup |
-|---|---:|---:|---:|
-| Cold (rebuild cache) | **0.73s** | 17.15s | **23.5x** |
-| Warm (best of 5 / avg of 3) | **0.08s** | 17.15s | **214x** |
-
-### Codex logs — 91 JSONL files, 1.7 GB
-
-| | `tu codex daily` | `bunx @ccusage/codex` | Speedup |
-|---|---:|---:|---:|
-| Cold (rebuild cache) | **0.92s** | 20.76s | **22.6x** |
-| Warm (best of 5 / avg of 3) | **0.15s** | 20.76s | **138x** |
-
-### Why the difference?
-
-1. **Rust-native parsing** — no JS runtime overhead, zero-copy JSONL deserialization
-2. **Parallel file scanning** — uses rayon for parallel I/O across all CPU cores
-3. **Incremental cache** — only re-parses files that changed since last run (by mtime + size)
-4. **Single binary** — no dependency resolution or module loading at startup
-
-## Reproduce the benchmark
+To compare them on your own logs:
 
 ```bash
-# Install both tools
-cargo install tokenusage --bin tu
-npm install -g ccusage
-
-# Warm cache run (Claude)
-hyperfine --warmup 3 'tu claude daily' 'bunx ccusage' --min-runs 5
-
-# Warm cache run (Codex)
-hyperfine --warmup 3 'tu codex daily' 'bunx @ccusage/codex' --min-runs 5
-
-# Cold cache run (tu only — clears cache first)
-rm -rf ~/.cache/tokenusage && hyperfine --runs 1 'tu claude daily'
+hyperfine --warmup 3 'tu claude daily --json' 'ccusage daily --json'
 ```
-
-> Results will vary based on hardware, log volume, and filesystem cache state.
 
 ## When to use which
 

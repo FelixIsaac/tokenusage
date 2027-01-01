@@ -241,7 +241,7 @@ pub(super) fn build_activity_daily_report(
                 group
                     .by_model
                     .into_iter()
-                    .map(|(model, totals)| (model, totals.to_counts()))
+                    .map(|(model, totals)| (model.to_string(), totals.to_counts()))
                     .collect::<BTreeMap<_, _>>(),
                 group
                     .by_source
@@ -350,7 +350,7 @@ pub(super) fn token_breakdowns_by_model(
         let counts = event.usage.to_counts();
         grand_total = grand_total.saturating_add(counts.total_tokens);
         totals
-            .entry(event.model.clone())
+            .entry(event.model.to_string())
             .or_default()
             .add_assign(counts);
     }
@@ -439,7 +439,7 @@ pub(super) fn project_label_for_activity(event: &UsageEvent) -> String {
         return project.to_string();
     }
 
-    let path = std::path::Path::new(&event.file_path);
+    let path = std::path::Path::new(&*event.file_path);
     if let Some(parent) = path.parent().and_then(|value| value.file_name()) {
         let name = parent.to_string_lossy().trim().to_string();
         if !name.is_empty() {

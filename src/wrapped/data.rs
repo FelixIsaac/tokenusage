@@ -338,14 +338,14 @@ pub(crate) fn build_wrapped_bundle(opts: WrappedBuildOptions<'_>) -> WrappedBund
 
         let day_agg = by_day.entry(day).or_default();
         day_agg.counts.add_assign(counts.clone());
-        *day_agg.by_model.entry(event.model.clone()).or_insert(0) += tok;
+        *day_agg.by_model.entry(event.model.to_string()).or_insert(0) += tok;
 
         let prov = by_provider.entry(event.source).or_default();
         prov.tokens += tok;
         prov.cost_usd += cost;
         prov.days.insert(day);
 
-        let mdl = by_model.entry(event.model.clone()).or_default();
+        let mdl = by_model.entry(event.model.to_string()).or_default();
         mdl.tokens += tok;
         mdl.output_tokens += counts.output_tokens + counts.reasoning_output_tokens;
         mdl.cache_read_tokens += counts.cache_read_input_tokens;
@@ -362,18 +362,18 @@ pub(crate) fn build_wrapped_bundle(opts: WrappedBuildOptions<'_>) -> WrappedBund
         }
 
         if !event.session.trim().is_empty() && event.session.trim() != "-" {
-            let sess = by_session.entry(event.session.clone()).or_default();
+            let sess = by_session.entry(event.session.to_string()).or_default();
             sess.tokens += tok;
             sess.cost_usd += cost;
             sess.first_date = Some(sess.first_date.map_or(day, |prev| prev.min(day)));
-            *sess.by_model.entry(event.model.clone()).or_insert(0) += tok;
+            *sess.by_model.entry(event.model.to_string()).or_insert(0) += tok;
         }
 
         let q_idx = ((day.month() - 1) / 3) as usize;
         by_quarter_totals[q_idx].0 += tok;
         by_quarter_totals[q_idx].1 += cost;
         let qm = by_quarter[q_idx]
-            .entry(event.model.clone())
+            .entry(event.model.to_string())
             .or_insert((0, 0.0));
         qm.0 += tok;
         qm.1 += cost;
@@ -562,13 +562,12 @@ pub(crate) fn build_wrapped_bundle(opts: WrappedBuildOptions<'_>) -> WrappedBund
         totals.cache_read_input_tokens + totals.cache_creation_input_tokens,
         totals.total_tokens,
     );
-    let reuse_ratio = insights.cache_reuse_ratio.unwrap_or_else(|| {
-        if totals.cache_creation_input_tokens > 0 {
-            totals.cache_read_input_tokens as f64 / totals.cache_creation_input_tokens as f64
-        } else {
-            0.0
-        }
-    });
+    let writes = totals.cache_creation_input_tokens;
+    let reuse_ratio = match insights.cache_reuse_ratio {
+        Some(ratio) => ratio,
+        None if writes > 0 => totals.cache_read_input_tokens as f64 / writes as f64,
+        None => 0.0,
+    };
     let savings_usd = insights
         .cache_savings_usd
         .unwrap_or_else(|| estimate_fallback_cache_savings(&totals));
@@ -1517,11 +1516,11 @@ mod tests {
             .with_timezone(&chrono::Utc);
         UsageEvent {
             timestamp: ts,
-            model: model.to_string(),
+            model: model.to_string().into(),
             source,
-            project: Some(project.to_string()),
-            session: session.to_string(),
-            file_path: String::new(),
+            project: Some(project.to_string().into()),
+            session: session.to_string().into(),
+            file_path: std::sync::Arc::from(""),
             usage: UsageAccumulator {
                 input_tokens: input,
                 output_tokens: output,

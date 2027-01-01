@@ -5,7 +5,7 @@
 <h1 align="center">tokenusage</h1>
 
 <p align="center">
-  <strong>不再毫无预警地被限速。0.08 秒掌握你的 AI 编码开销。</strong>
+  <strong>不再毫无预警地被限速。转眼之间看清你的 AI 编码开销。</strong>
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 
 **tokenusage** (`tu`) 是一款极速、100% 本地的 AI 编码助手用量与 Token 成本监控仪表盘（支持 CLI、TUI 与 GUI）。
 
-解析本地日志仅需 **0.08 秒**（比同类工具快 214 倍），`tu` 将 **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi 与 Anthropic API** 的用量数据统一收录到一个本地控制面板中。
+每次运行只读取有变化的日志（**19,609 个日志仅需 0.1 秒**，[实测](#-性能基准测试)），`tu` 将 **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok, DeepSeek, OpenRouter, Kimi 与 Anthropic API** 的用量数据统一收录到一个本地控制面板中。
 
 ---
 
@@ -79,9 +79,10 @@
 | 痛点 | tokenusage (`tu`) 解决方案 |
 | :--- | :--- |
 | **重构到一半被限速，毫无预警** | `tu live` 实时显示用量与剩余配额百分比 |
-| **不知道 AI 编码每天花多少钱** | `tu` 0.08 秒给出每日费用明细 |
+| **不知道 AI 编码每天花多少钱** | `tu` 列出每天的费用与各模型明细 |
 | **日志分散在多个 AI 编码工具中** | 统一仪表盘，合并 10 大 AI 服务商数据源 |
-| **现有日志工具在日志量大时卡顿** | 比 ccusage 快 214 倍（Rust + Rayon 并行扫描 + SQLite WAL） |
+| **现有日志工具在日志量大时卡顿** | 只读取新增和改动的日志，未变化的文件夹无需重新列出 |
+| **恢复的会话被重复计算** | 每个 Claude Code 请求只计一次，即使恢复或分叉的会话复制了它 |
 | **担心隐私日志上传到云端** | 100% 本地解析，数据绝不离开你的电脑 |
 | **不仅想看 Token，还想看编码时间** | `--with-activity` 增加真实编码时长与 Tokens/Hour 上下文 |
 | **想向团队或社交媒体分享战报** | `tu img` 生成高清可分享卡片 |
@@ -299,21 +300,16 @@ tu img week
 
 ## ⚡ 性能基准测试
 
-**测试环境:** Apple M3 Max, macOS 15.6.1 · `tu` v1.11.2 对比 `ccusage` v18.0.8
+在 19,609 个 Claude Code 日志（4.3 GB）上运行 `tu claude daily --json`，离线且不含历史记录。MacBook Air M5，10 核，24 GB，macOS 26.7，2027 年 1 月 1 日。每一轮两个版本都会以随机顺序各运行一次。
 
-### Codex — 91 个 JSONL 文件, 1.7 GB (`~/.codex/sessions`)
+| | `tu` 1.14.0 | `tu` 1.15.0 | 1.15.0 更快的轮数 |
+| :--- | ---: | ---: | ---: |
+| **没有新内容可读**（中位数） | 178 ms | **98 ms** | 31 / 31 |
+| **全部重新读取**（中位数，电脑繁忙时） | 2.55 s | **1.35 s** | 20 / 21 |
+| 处理器指令数，没有新内容可读 | 28 亿 | **13.5 亿** | |
+| 内存峰值，没有新内容可读 | 186 MB | **110 MB** | |
 
-| 模式 | `tu codex daily` | `bunx @ccusage/codex` | 加速倍数 |
-| :--- | :---: | :---: | :---: |
-| **冷启动 (重建缓存)** | **0.92s** | 20.76s | **22.6x** |
-| **热启动 (5 次最佳)** | **0.15s** | 20.76s | **138x** |
-
-### Claude — 1,521 个 JSONL 文件, 2.2 GB (`~/.claude/projects`)
-
-| 模式 | `tu claude daily` | `bunx ccusage` | 加速倍数 |
-| :--- | :---: | :---: | :---: |
-| **冷启动 (重建缓存)** | **0.73s** | 17.15s | **23.5x** |
-| **热启动 (5 次最佳)** | **0.08s** | 17.15s | **214x** |
+两个版本在这些日志上统计出的 Token 数完全一致。此前的 README 对比的是 ccusage 18，而 ccusage 后来已大幅提速，因此在重新测量之前不再列出旧数据。
 
 ---
 

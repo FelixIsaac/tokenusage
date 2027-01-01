@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use anyhow::{Result, bail};
 use comfy_table::{
-    Attribute, Cell, Color, ContentArrangement, Row, Table, modifiers::UTF8_ROUND_CORNERS,
-    presets::UTF8_FULL,
+    Attribute, Cell, CellAlignment, Color, ContentArrangement, Row, Table,
+    modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL,
 };
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
@@ -96,17 +96,18 @@ fn layout_columns(layout: TableLayout, show_activity: bool) -> Vec<&'static str>
             if show_activity {
                 cols.push("Tok/hr");
             } else {
-                cols.push("Input");
+                cols.push("Prompt");
                 cols.push("Output");
+                cols.push("Cached %");
             }
         }
         TableLayout::Full => {
             if show_activity {
                 cols.push("Tok/hr");
             }
-            cols.push("Input");
+            cols.push("Uncached Input");
             cols.push("Output");
-            cols.push("Cache Create");
+            cols.push("Cache Write");
             cols.push("Cache Read");
         }
     }
@@ -115,9 +116,27 @@ fn layout_columns(layout: TableLayout, show_activity: bool) -> Vec<&'static str>
     cols
 }
 
-fn set_layout_header(table: &mut Table, layout: TableLayout, show_activity: bool) {
+/// What the first column holds: reports by session and by project reuse the date field.
+fn first_column(rows: &[DailyRow]) -> &'static str {
+    let is_date =
+        |text: &str| text.len() >= 7 && text.bytes().all(|b| b.is_ascii_digit() || b == b'-');
+    match rows.first() {
+        Some(row) if row.date.contains(" | ") => "Project | Date",
+        Some(row) if !is_date(&row.date) => "Session",
+        _ => "Date",
+    }
+}
+
+fn set_layout_header(
+    table: &mut Table,
+    rows: &[DailyRow],
+    layout: TableLayout,
+    show_activity: bool,
+) {
+    let mut columns = layout_columns(layout, show_activity);
+    columns[0] = first_column(rows);
     table.set_header(
-        layout_columns(layout, show_activity)
+        columns
             .into_iter()
             .map(|title| header_cell(title, Color::Cyan))
             .collect::<Vec<_>>(),
@@ -152,8 +171,9 @@ fn layout_total_row(
                     t.total_tokens,
                 )));
             } else {
-                cells.push(bold(format_u64(t.input_tokens)));
+                cells.push(bold(format_u64(t.prompt_tokens())));
                 cells.push(bold(format_u64(t.output_tokens)));
+                cells.push(bold(format_cached_pct(t)));
             }
         }
         TableLayout::Full => {
@@ -185,7 +205,7 @@ fn report_table_for_layout(
     table
         .load_preset(UTF8_FULL)
         .apply_modifier(UTF8_ROUND_CORNERS);
-    set_layout_header(&mut table, layout, show_activity);
+    set_layout_header(&mut table, &report.daily, layout, show_activity);
     for row in &report.daily {
         table.add_row(primary_row(row, layout, show_activity));
         if show_breakdown {
@@ -198,6 +218,13 @@ fn report_table_for_layout(
         show_activity,
         total_models_cell,
     ));
+    // Everything after the date, the models and the coding time is a number.
+    for column in table
+        .column_iter_mut()
+        .skip(if show_activity { 3 } else { 2 })
+    {
+        column.set_cell_alignment(CellAlignment::Right);
+    }
     table
 }
 
@@ -404,7 +431,7 @@ fn trend_lines(trend: &ReportTrend) -> Vec<String> {
     ];
 
     for (label, old, new) in [
-        ("Fresh Input", before.input_tokens, after.input_tokens),
+        ("Uncached Input", before.input_tokens, after.input_tokens),
         ("Output", before.output_tokens, after.output_tokens),
         (
             "Reasoning",
@@ -470,7 +497,7 @@ fn trend_lines(trend: &ReportTrend) -> Vec<String> {
             relative(before.cost_per_mtoken, after.cost_per_mtoken),
         ),
         (
-            "Est. Cache Savings",
+            "Cache Savings",
             before.cache_savings_usd,
             after.cache_savings_usd,
             trend_usd,
@@ -497,9 +524,13 @@ fn trend_lines(trend: &ReportTrend) -> Vec<String> {
             (Some((old_label, old_share)), Some((new_label, new_share)))
                 if old_label == new_label =>
             {
+                // The only provider always has everything.
+                if old_share >= 99.95 && new_share >= 99.95 && label == "Top Provider" {
+                    continue;
+                }
                 let delta = trend_change(Some(new_share - old_share), " pp", 1);
                 lines.push(format!(
-                    "• {label:<17} {old_label} ({old_share:.1}% → {new_share:.1}%){delta}"
+                    "• {label:<17} {old_label} ({old_share:.1}% → {new_share:.1}% of tokens){delta}"
                 ));
             }
             (Some(_), _) | (_, Some(_)) => {
@@ -538,7 +569,7 @@ fn trend_lines(trend: &ReportTrend) -> Vec<String> {
             && (new - old).abs() >= 0.01
         {
             lines.push(format!(
-                "• Largest Model Cost Change {model} {} → {} ({})",
+                "• Biggest Change    {model} {} → {} ({})",
                 format_usd(old),
                 format_usd(new),
                 signed_trend_usd(new - old)
@@ -555,12 +586,10 @@ fn top_token_contributor(
     let (label, counts) = breakdown
         .iter()
         .max_by_key(|(_, counts)| counts.total_tokens)?;
-    (counts.total_tokens > 0 && total_tokens > 0).then(|| {
-        (
-            label.as_str(),
-            counts.total_tokens as f64 / total_tokens as f64 * 100.0,
-        )
-    })
+    (counts.total_tokens > 0 && total_tokens > 0).then_some((
+        label.as_str(),
+        counts.total_tokens as f64 / total_tokens as f64 * 100.0,
+    ))
 }
 
 fn trend_change(change: Option<f64>, unit: &str, precision: usize) -> String {
@@ -617,11 +646,9 @@ fn print_report_insights(insights: &ReportInsights, target_width: Option<usize>)
         spend_lines.push(text);
     }
     if let Some(cost_m) = insights.cost_per_mtoken {
-        let mut text = format!("• Effective Rate:   ${:.2} / 1M tokens", cost_m);
-        if let Some(tok_per_usd) = insights.tokens_per_usd {
-            text.push_str(&format!(" (avg {} tok/$)", format_u64(tok_per_usd)));
-        }
-        spend_lines.push(text);
+        spend_lines.push(format!("• Effective Rate:   ${cost_m:.2} / 1M tokens"));
+        spend_lines
+            .push("• Cost Basis:       API list prices, not a subscription bill".to_string());
     }
     if let Some(conc) = &insights.cost_concentration
         && conc.cost_pct - conc.token_pct >= 15.0
@@ -643,7 +670,8 @@ fn print_report_insights(insights: &ReportInsights, target_width: Option<usize>)
         } else {
             format!("• Primary Provider: {top_src}")
         };
-        if !insights.mix_tokens_pct.is_empty() {
+        // With one provider the mix says nothing that the share doesn't.
+        if insights.mix_tokens_pct.len() > 1 {
             let mut top = insights
                 .mix_tokens_pct
                 .iter()
@@ -662,7 +690,7 @@ fn print_report_insights(insights: &ReportInsights, target_width: Option<usize>)
     }
     if let Some(top_mod) = insights.top_model.as_deref() {
         let text = if let Some(share) = insights.top_model_share_pct {
-            format!("• Dominant Model:   {top_mod} ({share:.1}% of all tokens)")
+            format!("• Dominant Model:   {top_mod} ({share:.1}% of the tokens above)")
         } else {
             format!("• Dominant Model:   {top_mod}")
         };
@@ -741,10 +769,10 @@ fn print_report_insights(insights: &ReportInsights, target_width: Option<usize>)
     if let Some(scale) = &insights.scale {
         let mut scale_lines = Vec::new();
         scale_lines.push(format!(
-            "• Context Digested: {}",
+            "• Context Read:     {}",
             scale.digestion_headline()
         ));
-        scale_lines.push(format!("• Active Written:   {}", scale.creation_headline()));
+        scale_lines.push(format!("• Output Written:   {}", scale.creation_headline()));
         sections.push(("🌐 Human Scale & Equivalences", scale_lines));
     }
 
@@ -835,8 +863,9 @@ fn primary_row(row: &DailyRow, layout: TableLayout, show_activity: bool) -> Row 
                 Row::from(vec![
                     Cell::new(format_date_cell(&row.date)),
                     Cell::new(format_model_multiline(&row.models, layout)),
-                    Cell::new(format_u64(row.totals.input_tokens)),
+                    Cell::new(format_u64(row.totals.prompt_tokens())),
                     Cell::new(format_u64(row.totals.output_tokens)),
+                    Cell::new(format_cached_pct(&row.totals)),
                     Cell::new(format_u64(row.totals.total_tokens)),
                     Cell::new(format_usd(row.totals.cost_usd)).fg(Color::Green),
                 ])
@@ -923,8 +952,9 @@ fn add_breakdown_rows(table: &mut Table, row: &DailyRow, layout: TableLayout, sh
                     table.add_row(Row::from(vec![
                         Cell::new("").fg(Color::DarkGrey),
                         model_cell,
-                        Cell::new(format_u64(counts.input_tokens)).fg(Color::DarkGrey),
+                        Cell::new(format_u64(counts.prompt_tokens())).fg(Color::DarkGrey),
                         Cell::new(format_u64(counts.output_tokens)).fg(Color::DarkGrey),
+                        Cell::new(format_cached_pct(counts)).fg(Color::DarkGrey),
                         Cell::new(format_u64(counts.total_tokens)).fg(Color::DarkGrey),
                         Cell::new(format_usd(counts.cost_usd)).fg(Color::DarkGrey),
                     ]));
@@ -1431,8 +1461,9 @@ fn tui_headers(layout: TableLayout, show_activity: bool) -> Vec<&'static str> {
                 vec![
                     "Date",
                     "Models",
-                    "Input",
+                    "Prompt",
                     "Output",
+                    "Cached %",
                     "Total Tokens",
                     "Cost (USD)",
                 ]
@@ -1445,9 +1476,9 @@ fn tui_headers(layout: TableLayout, show_activity: bool) -> Vec<&'static str> {
                     "Models",
                     "Coding",
                     "Tok/hr",
-                    "Input",
+                    "Uncached Input",
                     "Output",
-                    "Cache Create",
+                    "Cache Write",
                     "Cache Read",
                     "Total Tokens",
                     "Cost (USD)",
@@ -1456,9 +1487,9 @@ fn tui_headers(layout: TableLayout, show_activity: bool) -> Vec<&'static str> {
                 vec![
                     "Date",
                     "Models",
-                    "Input",
+                    "Uncached Input",
                     "Output",
-                    "Cache Create",
+                    "Cache Write",
                     "Cache Read",
                     "Total Tokens",
                     "Cost (USD)",
@@ -1502,8 +1533,9 @@ fn tui_constraints(layout: TableLayout, show_activity: bool) -> Vec<Constraint> 
                 vec![
                     Constraint::Length(12),
                     Constraint::Percentage(30),
+                    Constraint::Length(15),
                     Constraint::Length(13),
-                    Constraint::Length(13),
+                    Constraint::Length(9),
                     Constraint::Length(15),
                     Constraint::Length(12),
                 ]
@@ -1516,10 +1548,10 @@ fn tui_constraints(layout: TableLayout, show_activity: bool) -> Vec<Constraint> 
                     Constraint::Percentage(26),
                     Constraint::Length(11),
                     Constraint::Length(14),
+                    Constraint::Length(14),
                     Constraint::Length(13),
                     Constraint::Length(13),
-                    Constraint::Length(13),
-                    Constraint::Length(13),
+                    Constraint::Length(15),
                     Constraint::Length(15),
                     Constraint::Length(12),
                 ]
@@ -1527,16 +1559,23 @@ fn tui_constraints(layout: TableLayout, show_activity: bool) -> Vec<Constraint> 
                 vec![
                     Constraint::Length(12),
                     Constraint::Percentage(30),
+                    Constraint::Length(14),
                     Constraint::Length(13),
                     Constraint::Length(13),
-                    Constraint::Length(13),
-                    Constraint::Length(13),
+                    Constraint::Length(15),
                     Constraint::Length(15),
                     Constraint::Length(12),
                 ]
             }
         }
     }
+}
+
+/// Share of the prompt that was served from cache, matching the cache hit rate in Insights.
+pub(crate) fn format_cached_pct(counts: &TokenCounts) -> String {
+    counts
+        .cached_pct()
+        .map_or_else(|| "-".to_string(), |pct| format!("{pct:.1}%"))
 }
 
 fn tui_rows(report: &DailyReport, layout: TableLayout, show_activity: bool) -> Vec<Vec<String>> {
@@ -1587,8 +1626,9 @@ fn tui_day_row(row: &DailyRow, layout: TableLayout, show_activity: bool) -> Vec<
                 vec![
                     date,
                     models,
-                    format_u64(row.totals.input_tokens),
+                    format_u64(row.totals.prompt_tokens()),
                     format_u64(row.totals.output_tokens),
+                    format_cached_pct(&row.totals),
                     format_u64(row.totals.total_tokens),
                     format_usd(row.totals.cost_usd),
                 ]
@@ -1662,8 +1702,9 @@ fn tui_total_row(report: &DailyReport, layout: TableLayout, show_activity: bool)
                 vec![
                     "TOTAL".to_string(),
                     models_cell,
-                    format_u64(report.totals.input_tokens),
+                    format_u64(report.totals.prompt_tokens()),
                     format_u64(report.totals.output_tokens),
+                    format_cached_pct(&report.totals),
                     format_u64(report.totals.total_tokens),
                     format_usd(report.totals.cost_usd),
                 ]
@@ -1841,9 +1882,7 @@ pub(crate) fn format_u64(value: u64) -> String {
     out
 }
 
-pub(crate) fn format_usd(value: f64) -> String {
-    format!("${value:.2}")
-}
+pub(crate) use crate::types::format_usd;
 
 fn format_date_cell(date: &str) -> String {
     let mut parts = date.splitn(3, '-');
@@ -1852,7 +1891,10 @@ fn format_date_cell(date: &str) -> String {
     let day = parts.next();
 
     match (year, month, day) {
-        (Some(y), Some(m), Some(d)) => format!("{y}\n{m}-{d}"),
+        // Session IDs have dashes too.
+        (Some(y), Some(m), Some(d)) if y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{y}\n{m}-{d}")
+        }
         _ => date.to_string(),
     }
 }

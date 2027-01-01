@@ -20,10 +20,10 @@ fn test_event(ts: DateTime<Utc>, source: SourceKind, total_tokens: u64) -> Usage
     UsageEvent {
         timestamp: ts,
         source,
-        model: "gpt-5.3-codex".to_string(),
-        session: "s".to_string(),
+        model: "gpt-5.3-codex".to_string().into(),
+        session: "s".to_string().into(),
         project: None,
-        file_path: "/tmp/log.jsonl".to_string(),
+        file_path: "/tmp/log.jsonl".to_string().into(),
         usage: UsageAccumulator {
             input_tokens: total_tokens,
             ..UsageAccumulator::default()
@@ -333,10 +333,10 @@ fn opencode_dedupe_prefers_message_id_across_db_and_legacy() {
     let base = UsageEvent {
         timestamp: ts,
         source: SourceKind::OpenCode,
-        model: "gpt-5".to_string(),
-        session: "s1".to_string(),
-        project: Some("p1".to_string()),
-        file_path: "opencode.db#msg_abc123".to_string(),
+        model: "gpt-5".to_string().into(),
+        session: "s1".to_string().into(),
+        project: Some("p1".to_string().into()),
+        file_path: "opencode.db#msg_abc123".to_string().into(),
         usage: UsageAccumulator {
             input_tokens: 10,
             output_tokens: 5,
@@ -347,11 +347,12 @@ fn opencode_dedupe_prefers_message_id_across_db_and_legacy() {
         base.clone(),
         UsageEvent {
             file_path: "C:/Users/me/.local/share/opencode/storage/message/s1/msg_abc123.json"
-                .to_string(),
+                .to_string()
+                .into(),
             ..base.clone()
         },
         UsageEvent {
-            file_path: "opencode.db#msg_def456".to_string(),
+            file_path: "opencode.db#msg_def456".to_string().into(),
             ..base.clone()
         },
         UsageEvent {
@@ -377,10 +378,10 @@ fn opencode_dedupe_falls_back_to_signature_without_msg_id() {
     let base = UsageEvent {
         timestamp: ts,
         source: SourceKind::OpenCode,
-        model: "gpt-5".to_string(),
-        session: "s1".to_string(),
-        project: Some("p1".to_string()),
-        file_path: "unknown-a.json".to_string(),
+        model: "gpt-5".to_string().into(),
+        session: "s1".to_string().into(),
+        project: Some("p1".to_string().into()),
+        file_path: "unknown-a.json".to_string().into(),
         usage: UsageAccumulator {
             input_tokens: 10,
             output_tokens: 5,
@@ -390,7 +391,7 @@ fn opencode_dedupe_falls_back_to_signature_without_msg_id() {
     let mut events = vec![
         base.clone(),
         UsageEvent {
-            file_path: "unknown-b.json".to_string(),
+            file_path: "unknown-b.json".to_string().into(),
             ..base.clone()
         },
         UsageEvent {
@@ -424,15 +425,15 @@ fn hydrate_cached_events_prefers_cached_metadata_over_file_fallback() {
         stats: CachedFileStats::default(),
         events: vec![CachedUsageEvent {
             timestamp: ts,
-            model: "gpt-5".to_string(),
+            model: "gpt-5".to_string().into(),
             usage: UsageAccumulator {
                 input_tokens: 12,
                 output_tokens: 4,
                 ..UsageAccumulator::default()
             },
-            session: Some("cached-session".to_string()),
-            project: Some("cached-project".to_string()),
-            file_path: Some("opencode.db#msg_abc".to_string()),
+            session: Some("cached-session".to_string().into()),
+            project: Some("cached-project".to_string().into()),
+            file_path: Some("opencode.db#msg_abc".to_string().into()),
             ..CachedUsageEvent::default()
         }],
         parsed_offset: 100,
@@ -454,9 +455,9 @@ fn hydrate_cached_events_prefers_cached_metadata_over_file_fallback() {
 
     assert_eq!(events.len(), 1);
     let event = &events[0];
-    assert_eq!(event.session, "cached-session");
+    assert_eq!(event.session, "cached-session".into());
     assert_eq!(event.project.as_deref(), Some("cached-project"));
-    assert_eq!(event.file_path, "opencode.db#msg_abc");
+    assert_eq!(event.file_path, "opencode.db#msg_abc".into());
 }
 
 #[test]
@@ -476,7 +477,7 @@ fn hydrate_cached_events_reprices_against_current_table() {
         stats: CachedFileStats::default(),
         events: vec![CachedUsageEvent {
             timestamp: ts,
-            model: "claude-sonnet-4-6".to_string(),
+            model: "claude-sonnet-4-6".to_string().into(),
             usage: UsageAccumulator {
                 input_tokens: 1_000_000,
                 cost_usd: 999.0, // stale cost from when the file was first parsed
@@ -529,7 +530,7 @@ fn hydrate_reprices_unknown_model_to_zero_like_parser() {
         stats: CachedFileStats::default(),
         events: vec![CachedUsageEvent {
             timestamp: ts,
-            model: "totally-unlisted-model-xyz".to_string(),
+            model: "totally-unlisted-model-xyz".to_string().into(),
             usage: UsageAccumulator {
                 input_tokens: 1_000_000,
                 cost_usd: 42.0, // stale non-zero cost

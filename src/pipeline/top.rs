@@ -132,9 +132,9 @@ pub(crate) async fn run_top(args: TopArgs) -> Result<()> {
             // Group events by session
             let mut grouped: HashMap<String, (GroupAggregate, u64, String)> = HashMap::new();
             for event in &parsed.loaded.events {
-                let entry = grouped
-                    .entry(event.session.clone())
-                    .or_insert_with(|| (GroupAggregate::default(), 0u64, event.file_path.clone()));
+                let entry = grouped.entry(event.session.to_string()).or_insert_with(|| {
+                    (GroupAggregate::default(), 0u64, event.file_path.to_string())
+                });
                 entry.0.add_event(event);
                 entry.1 += event.usage.output_tokens;
             }
@@ -175,8 +175,8 @@ pub(crate) async fn run_top(args: TopArgs) -> Result<()> {
                         rate_key: sid.clone(),
                         session_id: sid,
                         source,
-                        project: agg.project,
-                        primary_model,
+                        project: agg.project.map(|name| name.to_string()),
+                        primary_model: primary_model.to_string(),
                         totals: agg.totals.to_counts(),
                         last_activity: last,
                         output_tokens_total: out_total,

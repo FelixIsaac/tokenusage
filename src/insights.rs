@@ -233,7 +233,7 @@ impl ReportTrend {
 }
 
 pub(crate) fn relative_change_pct(previous: f64, difference: f64) -> Option<f64> {
-    (previous > 0.0).then(|| (difference / previous) * 100.0)
+    (previous > 0.0).then_some((difference / previous) * 100.0)
 }
 
 pub(crate) fn token_change_pct(previous: u64, latest: u64) -> Option<f64> {
@@ -306,7 +306,7 @@ pub(crate) fn compute_report_insights_with_pricing(
         None
     };
 
-    let (top_source, top_source_share_pct) = top_source_label(rows, total_tokens);
+    let (top_source, top_source_share_pct) = top_source_label(rows);
     let (top_model, top_model_share_pct) = top_model_label(rows, total_tokens);
     let peak_period = rows
         .iter()
@@ -427,19 +427,17 @@ fn cache_savings<'a>(
 }
 
 fn cache_hit_pct(totals: &TokenCounts) -> Option<f64> {
-    let prompt_tokens =
-        totals.input_tokens + totals.cache_creation_input_tokens + totals.cache_read_input_tokens;
-    percent(totals.cache_read_input_tokens, prompt_tokens)
+    totals.cached_pct()
 }
 
 fn cache_reuse_ratio(totals: &TokenCounts) -> Option<f64> {
     let writes = totals.cache_creation_input_tokens;
-    (writes > 0).then(|| totals.cache_read_input_tokens as f64 / writes as f64)
+    (writes > 0).then_some(totals.cache_read_input_tokens as f64 / writes as f64)
 }
 
 fn cost_per_mtoken(totals: &TokenCounts) -> Option<f64> {
     (totals.total_tokens > 0 && totals.cost_usd > 0.0)
-        .then(|| totals.cost_usd / (totals.total_tokens as f64 / 1_000_000.0))
+        .then_some(totals.cost_usd / (totals.total_tokens as f64 / 1_000_000.0))
 }
 
 /// Source whose cost share most exceeds its token share. The render layer
@@ -474,7 +472,9 @@ fn percent(part: u64, total: u64) -> Option<f64> {
     Some((part as f64 / total as f64) * 100.0)
 }
 
-fn top_source_label(rows: &[DailyRow], grand_total: u64) -> (Option<String>, Option<f64>) {
+/// The source with the most tokens, and its share of the tokens whose source is known. Totals
+/// restored from history have no source, and counting them would contradict the provider mix.
+fn top_source_label(rows: &[DailyRow]) -> (Option<String>, Option<f64>) {
     let mut totals = BTreeMap::<SourceKind, u64>::new();
     for row in rows {
         for (source, counts) in &row.sources {
@@ -483,14 +483,12 @@ fn top_source_label(rows: &[DailyRow], grand_total: u64) -> (Option<String>, Opt
             }
         }
     }
+    let known = totals.values().sum();
     let top = totals.into_iter().max_by_key(|(_, total)| *total);
     let Some((kind, total)) = top else {
         return (None, None);
     };
-    (
-        Some(kind.display_name().to_string()),
-        percent(total, grand_total),
-    )
+    (Some(kind.display_name().to_string()), percent(total, known))
 }
 
 fn parse_source_kind(raw: &str) -> Option<SourceKind> {

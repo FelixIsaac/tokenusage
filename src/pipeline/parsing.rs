@@ -1,15 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, bounded};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -25,6 +25,7 @@ use crate::types::{
 };
 
 use super::cache_codec::{decode_cached_file_entry, encode_cached_file_entry, entry_ts_bounds};
+use super::log_lines::{LogLines, read_tail_mark};
 use super::pricing::*;
 use super::*;
 
@@ -173,7 +174,7 @@ pub(super) fn parse_files_with_cache(
                         cache_key: key,
                         fingerprint,
                         strategy: ParseStrategy::Incremental {
-                            base_cache: cached.clone(),
+                            base_cache: Box::new(cached.clone()),
                         },
                     }));
                 }
@@ -217,8 +218,8 @@ pub(super) fn parse_files_with_cache(
         let mut raw_hits: Vec<(usize, CachedFileMeta, Vec<u8>)> =
             Vec::with_capacity(fetch_hits.len());
         if fetch_hits.len() + fetch_incr.len() > 512 {
-            let mut hit_map: HashMap<String, (usize, CachedFileMeta)> =
-                HashMap::with_capacity(fetch_hits.len());
+            let mut hit_map: FxHashMap<String, (usize, CachedFileMeta)> =
+                FxHashMap::with_capacity_and_hasher(fetch_hits.len(), Default::default());
             for (idx, key, meta) in fetch_hits {
                 hit_map.insert(key, (idx, meta));
             }
@@ -275,7 +276,9 @@ pub(super) fn parse_files_with_cache(
                                     file: files[idx].clone(),
                                     cache_key: key,
                                     fingerprint: fp,
-                                    strategy: ParseStrategy::Incremental { base_cache: entry },
+                                    strategy: ParseStrategy::Incremental {
+                                        base_cache: Box::new(entry),
+                                    },
                                 });
                             } else {
                                 parse_jobs.push(FileParseJob {
@@ -332,7 +335,9 @@ pub(super) fn parse_files_with_cache(
                         file: files[idx].clone(),
                         cache_key: key,
                         fingerprint: fp,
-                        strategy: ParseStrategy::Incremental { base_cache: entry },
+                        strategy: ParseStrategy::Incremental {
+                            base_cache: Box::new(entry),
+                        },
                     });
                 } else {
                     parse_jobs.push(FileParseJob {
@@ -345,29 +350,39 @@ pub(super) fn parse_files_with_cache(
             }
         }
 
-        let decoded_hits: Vec<Vec<InternalEvent>> = raw_hits
-            .par_iter()
-            .map(|(idx, meta, blob)| {
-                match decode_cached_file_entry(
-                    blob,
-                    meta.fingerprint,
-                    meta.stats.clone(),
-                    meta.parsed_offset,
-                ) {
-                    Ok(entry) => hydrate_cached_internal_events_owned(
-                        &files[*idx],
-                        entry,
-                        filter,
-                        timezone,
-                        &pricing,
-                        &stats,
-                    ),
-                    Err(_) => Vec::new(),
-                }
-            })
-            .collect();
+        let decoded_hits: Vec<std::result::Result<Vec<InternalEvent>, (usize, FileFingerprint)>> =
+            raw_hits
+                .par_iter()
+                .map(|(idx, meta, blob)| {
+                    match decode_cached_file_entry(
+                        blob,
+                        meta.fingerprint,
+                        meta.stats.clone(),
+                        meta.parsed_offset,
+                    ) {
+                        Ok(entry) => Ok(hydrate_cached_internal_events_owned(
+                            &files[*idx],
+                            entry,
+                            filter,
+                            timezone,
+                            &pricing,
+                            &stats,
+                        )),
+                        Err(_) => Err((*idx, meta.fingerprint)),
+                    }
+                })
+                .collect();
         for hit in decoded_hits {
-            internal_events.extend(hit);
+            match hit {
+                Ok(events) => internal_events.extend(events),
+                // An entry that can't be understood says nothing about the log: read it.
+                Err((idx, fingerprint)) => parse_jobs.push(FileParseJob {
+                    file: files[idx].clone(),
+                    cache_key: cache_file_key(&files[idx].path),
+                    fingerprint,
+                    strategy: ParseStrategy::Full,
+                }),
+            }
         }
     }
 
@@ -439,9 +454,9 @@ pub(super) fn parse_files_with_cache(
     }
 
     // Cross-file deduplication for Claude (handles resumed/forked transcripts deterministically
-    // using max() per token channel) and Grok (if prompt copies exist across files).
+    // keeping each request's final snapshot) and Grok (if prompt copies exist across files).
     if files.iter().any(|file| file.source == SourceKind::Claude) {
-        dedupe_claude_events_max_merge(&mut internal_events, &pricing);
+        dedupe_claude_events(&mut internal_events, &pricing);
     }
     if files.iter().any(|file| {
         matches!(
@@ -1160,8 +1175,9 @@ pub(super) fn discover_files(
         })
         .collect();
 
-    files.par_sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    files.dedup_by(|a, b| a.path == b.path);
+    // By plain text: comparing paths part by part costs more than everything else here.
+    files.par_sort_unstable_by(|a, b| a.path.as_os_str().cmp(b.path.as_os_str()));
+    files.dedup_by(|a, b| a.path.as_os_str() == b.path.as_os_str());
     files
 }
 
@@ -1203,6 +1219,11 @@ fn discover_files_in_root_with_threads(
             });
         }
     }
+    #[cfg(unix)]
+    if let Some(listing_dir) = &ignore_rules.listing_dir {
+        return discover_with_listing(kind, root, ignore_rules, listing_dir, initial);
+    }
+
     let rules = ignore_rules.clone();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -1270,36 +1291,8 @@ fn discover_files_in_root_with_threads(
                 return ignore::WalkState::Continue;
             }
 
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            if !is_provider_log(kind, path) {
                 return ignore::WalkState::Continue;
-            };
-            if !provider_accepts_extension(kind, ext) {
-                return ignore::WalkState::Continue;
-            }
-
-            if kind == SourceKind::OpenCode {
-                // Restrict OpenCode discovery to message JSONs; skip db/log/snapshots.
-                let normalized = path
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase();
-                if !normalized.contains("/storage/message/") {
-                    return ignore::WalkState::Continue;
-                }
-            }
-
-            if kind == SourceKind::Grok {
-                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if file_name != "updates.jsonl" && file_name != "unified.jsonl" {
-                    return ignore::WalkState::Continue;
-                }
-            }
-
-            if kind == SourceKind::Muse {
-                let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                if file_name != "session.jsonl" {
-                    return ignore::WalkState::Continue;
-                }
             }
 
             collector.buf.push(DiscoveredFile {
@@ -1317,6 +1310,71 @@ fn discover_files_in_root_with_threads(
     });
 
     out.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether a regular file at `path` is a log that `kind` writes.
+fn is_provider_log(kind: SourceKind, path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    if !provider_accepts_extension(kind, ext) {
+        return false;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match kind {
+        // Only message JSONs; skip db/log/snapshots.
+        SourceKind::OpenCode => path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+            .contains("/storage/message/"),
+        SourceKind::Grok => file_name == "updates.jsonl" || file_name == "unified.jsonl",
+        SourceKind::Muse => file_name == "session.jsonl",
+        _ => true,
+    }
+}
+
+/// Finds the logs under `root` without listing folders that haven't changed since the last run.
+#[cfg(unix)]
+fn discover_with_listing(
+    kind: SourceKind,
+    root: &Path,
+    rules: &PathIgnoreRules,
+    listing_dir: &Path,
+    mut found: Vec<DiscoveredFile>,
+) -> Vec<DiscoveredFile> {
+    let mut names: Vec<&str> = rules.ignored_dir_names.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    // The version number changes when the choices made in this file do.
+    let chosen_by = format!("1|{kind:?}|{names:?}|{:?}", rules.path_fragments);
+    let place = format!("{kind:?}|{}", root.display());
+    let file = listing_dir.join(format!("listing-{:016x}.bin", fnv1a_64(place.as_bytes())));
+
+    let depth_limit = if kind == SourceKind::Grok {
+        4
+    } else {
+        usize::MAX
+    };
+    let root_depth = root.components().count();
+    let keep_dir = |dir: &Path| {
+        let name = dir.file_name().and_then(|n| n.to_str());
+        !name.is_some_and(|name| should_prune_subdir(kind, name))
+            && !rules.should_skip_dir(dir)
+            && dir.components().count() - root_depth < depth_limit
+    };
+    let keep_log = |path: &Path| !rules.should_skip_path(path) && is_provider_log(kind, path);
+
+    found.extend(
+        super::listing::Listing::load(file, fnv1a_64(chosen_by.as_bytes()), rules.relist)
+            .logs(root, &keep_dir, &keep_log)
+            .into_iter()
+            .map(|path| DiscoveredFile {
+                source: kind,
+                root: root.to_path_buf(),
+                path: normalized_discovered_path(&path),
+            }),
+    );
+    found
 }
 
 pub(super) fn dedupe_opencode_events(events: &mut Vec<UsageEvent>) {
@@ -1406,53 +1464,57 @@ pub(super) enum MultiLineResult {
     MissingUsage,
 }
 
-fn merge_usage_max(dst: &mut UsageAccumulator, src: UsageAccumulator) -> bool {
-    let mut changed = false;
-    if src.input_tokens > dst.input_tokens {
-        dst.input_tokens = src.input_tokens;
-        changed = true;
+/// Merge a repeated Claude record (same message and request) into the one already held.
+///
+/// Repeats are snapshots of one request, so exactly one snapshot's token split is kept.
+/// Taking the highest value of each field instead would count the same prompt twice when
+/// a gateway first logs it as all new input and then as mostly cache reads.
+///
+/// The final snapshot has the most output. Ties prefer the one that knows about caching.
+/// The choice does not depend on the order in which files are read.
+fn merge_claude_snapshot(
+    dst: &mut UsageAccumulator,
+    dst_cache_1h: &mut u64,
+    src: UsageAccumulator,
+    src_cache_1h: u64,
+) -> bool {
+    let rank = |u: &UsageAccumulator| {
+        (
+            u.output_tokens,
+            u.cache_read_input_tokens + u.cache_creation_input_tokens,
+            u.cache_read_input_tokens,
+            u.input_tokens,
+            u.reasoning_output_tokens,
+        )
+    };
+    let src_wins = rank(&src) > rank(dst);
+    let cache_1h = if src.cache_creation_input_tokens == dst.cache_creation_input_tokens {
+        src_cache_1h.max(*dst_cache_1h)
+    } else if src_wins {
+        src_cache_1h
+    } else {
+        *dst_cache_1h
+    };
+    let changed = src_wins || cache_1h != *dst_cache_1h;
+    if src_wins {
+        *dst = src;
     }
-    if src.cache_creation_input_tokens > dst.cache_creation_input_tokens {
-        dst.cache_creation_input_tokens = src.cache_creation_input_tokens;
-        changed = true;
-    }
-    if src.cache_read_input_tokens > dst.cache_read_input_tokens {
-        dst.cache_read_input_tokens = src.cache_read_input_tokens;
-        changed = true;
-    }
-    if src.output_tokens > dst.output_tokens {
-        dst.output_tokens = src.output_tokens;
-        changed = true;
-    }
-    if src.reasoning_output_tokens > dst.reasoning_output_tokens {
-        dst.reasoning_output_tokens = src.reasoning_output_tokens;
-        changed = true;
-    }
+    *dst_cache_1h = cache_1h;
     changed
 }
 
-fn merge_ctx_max(dst: &mut PricingContext, src: PricingContext) -> bool {
-    let mut changed = false;
-    if src.cache_creation_1h_tokens > dst.cache_creation_1h_tokens {
-        dst.cache_creation_1h_tokens = src.cache_creation_1h_tokens;
-        changed = true;
+fn merge_reported_cost_max(dst: &mut Option<f64>, src: Option<f64>) -> bool {
+    match (*dst, src) {
+        (None, Some(_)) => *dst = src,
+        (Some(d), Some(s)) if s > d => *dst = src,
+        _ => return false,
     }
-    match (dst.reported_cost_usd, src.reported_cost_usd) {
-        (None, Some(s)) => {
-            dst.reported_cost_usd = Some(s);
-            changed = true;
-        }
-        (Some(d), Some(s)) if s > d => {
-            dst.reported_cost_usd = Some(s);
-            changed = true;
-        }
-        _ => {}
-    }
-    changed
+    true
 }
 
-fn dedupe_claude_events_max_merge(events: &mut Vec<InternalEvent>, pricing: &PricingTable) {
-    let mut seen = HashMap::<u64, usize>::new();
+fn dedupe_claude_events(events: &mut Vec<InternalEvent>, pricing: &PricingTable) {
+    let mut seen =
+        FxHashMap::<u64, usize>::with_capacity_and_hasher(events.len(), Default::default());
     let mut out = Vec::<InternalEvent>::with_capacity(events.len());
     for item in events.drain(..) {
         if item.event.source != SourceKind::Claude {
@@ -1465,8 +1527,24 @@ fn dedupe_claude_events_max_merge(events: &mut Vec<InternalEvent>, pricing: &Pri
         };
         if let Some(&idx) = seen.get(&hash) {
             let held = &mut out[idx];
-            let mut changed = merge_usage_max(&mut held.event.usage, item.event.usage);
-            changed |= merge_ctx_max(&mut held.pricing_ctx, item.pricing_ctx);
+            // A resumed or forked session copies requests into its own log. Credit each to the same
+            // log every time, whichever was read first.
+            if item.event.file_path < held.event.file_path {
+                held.event.file_path = item.event.file_path;
+                held.event.session = item.event.session;
+                held.event.project = item.event.project;
+            }
+            held.event.timestamp = held.event.timestamp.min(item.event.timestamp);
+            let mut changed = merge_claude_snapshot(
+                &mut held.event.usage,
+                &mut held.pricing_ctx.cache_creation_1h_tokens,
+                item.event.usage,
+                item.pricing_ctx.cache_creation_1h_tokens,
+            );
+            changed |= merge_reported_cost_max(
+                &mut held.pricing_ctx.reported_cost_usd,
+                item.pricing_ctx.reported_cost_usd,
+            );
             if changed {
                 held.event.usage.cost_usd = pricing
                     .estimate_cost_with_context(
@@ -1501,8 +1579,51 @@ fn dedupe_hash_events(events: &mut Vec<InternalEvent>) {
     *events = out;
 }
 
+/// Whether long reads may report how far they are on stderr.
+static SHOW_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// Lets reports say how far they are when there is a lot to read, if somebody can see it.
+#[cfg(feature = "cli")]
+pub(crate) fn show_progress_on_terminal() {
+    use std::io::IsTerminal;
+    SHOW_PROGRESS.store(std::io::stderr().is_terminal(), Ordering::Relaxed);
+}
+
+/// Reads shorter than this are over before anybody wonders.
+const PROGRESS_FROM_BYTES: u64 = 1 << 30;
+
+/// Prints progress until `stop` is dropped, then clears its line.
+fn report_progress(logs: usize, total: u64, done: &AtomicU64, stop: &Receiver<()>) {
+    use std::io::Write;
+    let gb = |bytes: u64| bytes as f64 / 1e9;
+    let mut shown = false;
+    while stop.recv_timeout(Duration::from_millis(400)) == Err(RecvTimeoutError::Timeout) {
+        let done = done.load(Ordering::Relaxed).min(total);
+        eprint!(
+            "\r\x1b[2KReading {logs} new or changed logs: {:.1} of {:.1} GB ({}%). Later runs only read what changed.",
+            gb(done),
+            gb(total),
+            done * 100 / total.max(1),
+        );
+        let _ = std::io::stderr().flush();
+        shown = true;
+    }
+    if shown {
+        eprint!("\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
+}
+
+fn bytes_to_read(job: &FileParseJob) -> u64 {
+    let known = match &job.strategy {
+        ParseStrategy::Full => 0,
+        ParseStrategy::Incremental { base_cache } => base_cache.parsed_offset,
+    };
+    job.fingerprint.size.saturating_sub(known)
+}
+
 pub(super) fn parse_files_concurrently(
-    files: Vec<FileParseJob>,
+    mut files: Vec<FileParseJob>,
     workers: usize,
     filter: DateFilter,
     timezone: TimeZoneMode,
@@ -1514,34 +1635,56 @@ pub(super) fn parse_files_concurrently(
         return WorkerParseOutput::default();
     }
 
-    let (tx, rx) = bounded::<FileParseJob>(4096);
-
-    let producer = {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            for file in files {
-                if tx.send(file).is_err() {
-                    break;
-                }
-            }
-        })
-    };
-    drop(tx);
+    // Biggest first, so that one long log doesn't finish alone at the end. macOS opens files nearly
+    // one at a time however many threads ask, so a few workers take the small logs, which are
+    // mostly opening, while the others read the big ones.
+    files.sort_by_key(|job| std::cmp::Reverse(bytes_to_read(job)));
+    let (logs, total) = (files.len(), files.iter().map(bytes_to_read).sum::<u64>());
+    let done = Arc::new(AtomicU64::new(0));
+    let progress =
+        (SHOW_PROGRESS.load(Ordering::Relaxed) && total >= PROGRESS_FROM_BYTES).then(|| {
+            let (stop, stopped) = bounded::<()>(0);
+            let done = done.clone();
+            let printer = thread::spawn(move || report_progress(logs, total, &done, &stopped));
+            (stop, printer)
+        });
+    let queue = Arc::new(Mutex::new(VecDeque::from(files)));
+    let small_workers = workers / 2;
 
     let mut handles = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let rx = rx.clone();
+    for worker in 0..workers {
+        let queue = queue.clone();
         let pricing = pricing.clone();
         let stats = stats.clone();
         let timezone = timezone.clone();
+        let done = done.clone();
 
         let handle = thread::spawn(move || {
-            worker_loop(rx, filter, &timezone, &pricing, &stats, cache_enabled)
+            super::waited_for_thread();
+            let next = || {
+                let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
+                if worker < small_workers {
+                    queue.pop_back()
+                } else {
+                    queue.pop_front()
+                }
+            };
+            let after = |bytes| {
+                done.fetch_add(bytes, Ordering::Relaxed);
+            };
+            worker_loop(
+                next,
+                after,
+                filter,
+                &timezone,
+                &pricing,
+                &stats,
+                cache_enabled,
+            )
         });
         handles.push(handle);
     }
 
-    let _ = producer.join();
     let mut out = WorkerParseOutput::default();
     for handle in handles {
         if let Ok(mut worker) = handle.join() {
@@ -1549,11 +1692,16 @@ pub(super) fn parse_files_concurrently(
             out.cache_updates.append(&mut worker.cache_updates);
         }
     }
+    if let Some((stop, printer)) = progress {
+        drop(stop);
+        let _ = printer.join();
+    }
     out
 }
 
 pub(super) fn worker_loop(
-    rx: Receiver<FileParseJob>,
+    next: impl Fn() -> Option<FileParseJob>,
+    after: impl Fn(u64),
     filter: DateFilter,
     timezone: &TimeZoneMode,
     pricing: &PricingTable,
@@ -1561,7 +1709,8 @@ pub(super) fn worker_loop(
     cache_enabled: bool,
 ) -> WorkerParseOutput {
     let mut output = WorkerParseOutput::default();
-    while let Ok(job) = rx.recv() {
+    while let Some(job) = next() {
+        let bytes = bytes_to_read(&job);
         let cache_key = cache_enabled.then(|| job.cache_key.clone());
         if let Some(parsed) =
             parse_single_file(job, filter, timezone, pricing, stats, cache_enabled)
@@ -1571,6 +1720,7 @@ pub(super) fn worker_loop(
                 output.cache_updates.push((cache_key, parsed.cache_entry));
             }
         }
+        after(bytes);
     }
     output
 }
@@ -1608,7 +1758,7 @@ pub(super) fn parse_single_file(
         return parse_opencode_message_file(job, filter, timezone, pricing, stats, cache_enabled);
     }
 
-    let input = match File::open(&job.file.path) {
+    let mut input = match File::open(&job.file.path) {
         Ok(f) => f,
         Err(_) => {
             stats.files_open_failed.fetch_add(1, Ordering::Relaxed);
@@ -1617,16 +1767,16 @@ pub(super) fn parse_single_file(
     };
 
     let (session, project) = derive_session_meta(&job.file);
-    let file_path = job.file.path.display().to_string();
+    let (session, project): (Arc<str>, Option<Arc<str>>) = (session.into(), project.map(Arc::from));
+    let file_path: Arc<str> = job.file.path.display().to_string().into();
 
-    let mut reader = BufReader::with_capacity(64 * 1024, input);
     let mut codex_state = CodexParseState::default();
     let mut pi_session_id = String::new();
 
     let mut local_events: Vec<InternalEvent> = Vec::new();
     let mut cached_events: Vec<CachedUsageEvent> = Vec::new();
-    let mut claude_cached_idx: HashMap<u64, usize> = HashMap::new();
-    let mut claude_local_idx: HashMap<u64, usize> = HashMap::new();
+    let mut claude_cached_idx: FxHashMap<u64, usize> = FxHashMap::default();
+    let mut claude_local_idx: FxHashMap<u64, usize> = FxHashMap::default();
     let mut lines_total = 0usize;
     let mut lines_parsed = 0usize;
     let mut lines_invalid_json = 0usize;
@@ -1637,12 +1787,14 @@ pub(super) fn parse_single_file(
     let mut parsed_offset = 0u64;
 
     if let ParseStrategy::Incremental { ref base_cache } = job.strategy {
-        let fallback_offset = base_cache.fingerprint.size;
-        let seek_offset = base_cache
-            .parsed_offset
-            .max(fallback_offset)
-            .min(job.fingerprint.size);
-        if seek_offset > 0 && reader.seek(SeekFrom::Start(seek_offset)).is_ok() {
+        let seek_offset = base_cache.parsed_offset.min(job.fingerprint.size);
+        // Pi names its session in the first line, which is only remembered through its events.
+        let lost_session = job.file.source == SourceKind::Pi && base_cache.events.is_empty();
+        // A log that was rewritten instead of added to has to be read from the start.
+        if seek_offset > 0
+            && !lost_session
+            && read_tail_mark(&mut input, seek_offset) == Some(base_cache.tail_mark)
+        {
             parsed_offset = seek_offset;
             base_stats = base_cache.stats.clone();
             cached_events.extend(base_cache.events.iter().cloned());
@@ -1667,6 +1819,7 @@ pub(super) fn parse_single_file(
                     .codex_fork_anchor_ms
                     .and_then(DateTime::from_timestamp_millis);
                 codex_state.request_ledger_active = base_cache.codex_request_ledger_active;
+                codex_state.last_usage_signature = base_cache.codex_last_signature;
             } else if job.file.source == SourceKind::Pi
                 && let Some(prev_session) = base_cache
                     .events
@@ -1675,47 +1828,66 @@ pub(super) fn parse_single_file(
                     .find_map(|ev| ev.session.clone())
                     .filter(|s| !s.is_empty())
             {
-                pi_session_id = prev_session;
+                pi_session_id = prev_session.to_string();
             }
         } else {
-            let _ = reader.seek(SeekFrom::Start(0));
+            let _ = input.seek(SeekFrom::Start(0));
         }
     }
     let hydrated_len = local_events.len();
     let mut day_cache = LocalDayCache::new(timezone);
 
-    let mut line = String::with_capacity(512);
-    loop {
-        line.clear();
-        let bytes = match reader.read_line(&mut line) {
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        if bytes == 0 {
-            break;
+    // Stop at the size seen before reading, so that a log that grows meanwhile is read on from
+    // exactly there next time. Without a cache the size isn't known, and isn't needed.
+    let limit = match job.fingerprint.size {
+        0 => u64::MAX,
+        size => size.saturating_sub(parsed_offset),
+    };
+    let finder = match provider_fast_line_markers(job.file.source) {
+        [marker] => Some(memchr::memmem::Finder::new(*marker)),
+        _ => None,
+    };
+    // What can be relied on next time, when the last line isn't finished yet.
+    let mut before_unfinished: Option<(Vec<CachedUsageEvent>, CodexParseState, [usize; 4])> = None;
+    let mut reader = LogLines::new(input, limit, finder.as_ref());
+    // A read error ends the log early; what follows it is read next time.
+    while let Ok(Some(next)) = reader.next() {
+        let finished = next.finished;
+        if !finished && cache_enabled {
+            before_unfinished = Some((
+                cached_events.clone(),
+                codex_state.clone(),
+                [
+                    lines_total,
+                    lines_invalid_json,
+                    lines_missing_usage,
+                    lines_unknown_pricing,
+                ],
+            ));
         }
-        if bytes > MAX_JSON_LINE_BYTES {
+        lines_total += 1;
+        if next.bytes.len() >= MAX_JSON_LINE_BYTES {
             lines_invalid_json += 1;
             continue;
         }
-        if line.ends_with('\n') {
-            line.pop();
-            if line.ends_with('\r') {
-                line.pop();
-            }
-        }
+        let Ok(line) = std::str::from_utf8(next.bytes) else {
+            lines_invalid_json += 1;
+            continue;
+        };
 
-        lines_total += 1;
-
-        if should_skip_parse_by_line_prefix(job.file.source, &line) {
+        // With one marker the reader has passed over such lines already, except for a last one
+        // that isn't finished.
+        if (finder.is_none() || !finished)
+            && should_skip_parse_by_line_prefix(job.file.source, line)
+        {
             lines_missing_usage += 1;
             continue;
         }
 
         let multi = match job.file.source {
-            SourceKind::Claude => parse_claude_usage_line_records(&line),
-            SourceKind::Codex => parse_codex_usage_line_records(&line, &mut codex_state, pricing),
-            SourceKind::Gemini => match parse_gemini_usage_line(&line, pricing) {
+            SourceKind::Claude => parse_claude_usage_line_records(line),
+            SourceKind::Codex => parse_codex_usage_line_records(line, &mut codex_state, pricing),
+            SourceKind::Gemini => match parse_gemini_usage_line(line, pricing) {
                 ParseLineResult::Parsed(p) => MultiLineResult::Parsed(vec![ParsedRecord {
                     event: p.event,
                     pricing_ctx: PricingContext::default(),
@@ -1726,9 +1898,9 @@ pub(super) fn parse_single_file(
                 ParseLineResult::MissingUsage => MultiLineResult::MissingUsage,
             },
             SourceKind::OpenCode => unreachable!("OpenCode is parsed as whole-file JSON"),
-            SourceKind::Grok => parse_grok_usage_line_records(&line, pricing),
-            SourceKind::Pi => parse_pi_usage_line_records(&line, &mut pi_session_id, pricing),
-            SourceKind::Muse => parse_muse_usage_line_records(&line, pricing),
+            SourceKind::Grok => parse_grok_usage_line_records(line, pricing),
+            SourceKind::Pi => parse_pi_usage_line_records(line, &mut pi_session_id, pricing),
+            SourceKind::Muse => parse_muse_usage_line_records(line, pricing),
         };
 
         let records = match multi {
@@ -1751,20 +1923,30 @@ pub(super) fn parse_single_file(
                 if let Some(&c_idx) = claude_cached_idx.get(&hash) {
                     is_dup = true;
                     let c_ev = &mut cached_events[c_idx];
-                    merge_usage_max(&mut c_ev.usage, parsed.event.usage);
-                    if parsed.pricing_ctx.cache_creation_1h_tokens > c_ev.cache_creation_1h_tokens {
-                        c_ev.cache_creation_1h_tokens = parsed.pricing_ctx.cache_creation_1h_tokens;
-                    }
-                    if let Some(rc) = parsed.pricing_ctx.reported_cost_usd {
-                        c_ev.reported_cost_usd =
-                            Some(c_ev.reported_cost_usd.map_or(rc, |prev| prev.max(rc)));
-                    }
+                    merge_claude_snapshot(
+                        &mut c_ev.usage,
+                        &mut c_ev.cache_creation_1h_tokens,
+                        parsed.event.usage,
+                        parsed.pricing_ctx.cache_creation_1h_tokens,
+                    );
+                    merge_reported_cost_max(
+                        &mut c_ev.reported_cost_usd,
+                        parsed.pricing_ctx.reported_cost_usd,
+                    );
                 }
                 if let Some(&l_idx) = claude_local_idx.get(&hash) {
                     is_dup = true;
                     let l_ev = &mut local_events[l_idx];
-                    merge_usage_max(&mut l_ev.event.usage, parsed.event.usage);
-                    merge_ctx_max(&mut l_ev.pricing_ctx, parsed.pricing_ctx);
+                    merge_claude_snapshot(
+                        &mut l_ev.event.usage,
+                        &mut l_ev.pricing_ctx.cache_creation_1h_tokens,
+                        parsed.event.usage,
+                        parsed.pricing_ctx.cache_creation_1h_tokens,
+                    );
+                    merge_reported_cost_max(
+                        &mut l_ev.pricing_ctx.reported_cost_usd,
+                        parsed.pricing_ctx.reported_cost_usd,
+                    );
                 }
                 if is_dup {
                     continue;
@@ -1818,6 +2000,11 @@ pub(super) fn parse_single_file(
         }
     }
 
+    lines_total += reader.skipped;
+    lines_missing_usage += reader.skipped;
+    let read_to = parsed_offset + reader.consumed;
+    let skipped = reader.skipped;
+
     if job.file.source == SourceKind::Claude {
         for (idx, item) in local_events.iter_mut().enumerate() {
             match pricing.estimate_cost_with_context(
@@ -1853,8 +2040,25 @@ pub(super) fn parse_single_file(
         .lines_parsed
         .fetch_add(lines_parsed, Ordering::Relaxed);
 
+    if let Some((events, state, [total, invalid, missing, unknown])) = before_unfinished {
+        cached_events = events;
+        codex_state = state;
+        (lines_total, lines_missing_usage) = (total + skipped, missing + skipped);
+        (lines_invalid_json, lines_unknown_pricing) = (invalid, unknown);
+    }
+    let mut input = reader.into_file();
+    let tail_mark = cache_enabled
+        .then(|| read_tail_mark(&mut input, read_to))
+        .flatten()
+        .unwrap_or_default();
+
     let cache_entry = CachedFileEntry {
-        fingerprint: job.fingerprint,
+        fingerprint: FileFingerprint {
+            // Normally the whole log. If its last line isn't finished, or reading failed, the log
+            // now looks longer than this and the rest of it is read next time.
+            size: read_to,
+            ..job.fingerprint
+        },
         stats: CachedFileStats {
             lines_total: base_stats.lines_total + lines_total,
             lines_invalid_json: base_stats.lines_invalid_json + lines_invalid_json,
@@ -1862,12 +2066,14 @@ pub(super) fn parse_single_file(
             lines_unknown_pricing: base_stats.lines_unknown_pricing + lines_unknown_pricing,
         },
         events: cached_events,
-        parsed_offset: job.fingerprint.size.max(parsed_offset),
+        parsed_offset: read_to,
+        tail_mark,
         codex_last_model: codex_state.current_model,
         codex_last_totals: codex_state.previous_totals,
         codex_service_tier: codex_state.service_tier,
         codex_fork_anchor_ms: codex_state.fork_anchor_ts.map(|ts| ts.timestamp_millis()),
         codex_request_ledger_active: codex_state.request_ledger_active,
+        codex_last_signature: codex_state.last_usage_signature,
     };
 
     Some(ParsedFileOutput {
@@ -2594,10 +2800,10 @@ fn parse_claude_usage_line_records(line: &str) -> MultiLineResult {
         event: UsageEvent {
             timestamp,
             source: SourceKind::Claude,
-            model: model.to_string(),
-            session: session.clone(),
+            model: model.to_string().into(),
+            session: session.clone().into(),
             project: None,
-            file_path: String::new(),
+            file_path: Arc::from(""),
             usage,
         },
         pricing_ctx: PricingContext {
@@ -2646,10 +2852,10 @@ fn parse_claude_usage_line_records(line: &str) -> MultiLineResult {
                 event: UsageEvent {
                     timestamp,
                     source: SourceKind::Claude,
-                    model: adv_model.to_string(),
-                    session: session.clone(),
+                    model: adv_model.to_string().into(),
+                    session: session.clone().into(),
                     project: None,
-                    file_path: String::new(),
+                    file_path: Arc::from(""),
                     usage: adv_usage,
                 },
                 pricing_ctx: PricingContext {
@@ -2723,10 +2929,10 @@ pub(super) fn parse_gemini_usage_line(line: &str, pricing: &PricingTable) -> Par
         event: UsageEvent {
             timestamp,
             source: SourceKind::Gemini,
-            model,
-            session: String::new(),
+            model: model.into(),
+            session: Arc::from(""),
             project: None,
-            file_path: String::new(),
+            file_path: Arc::from(""),
             usage: UsageAccumulator { cost_usd, ..usage },
         },
         used_unknown_pricing,
@@ -3036,10 +3242,10 @@ pub(super) fn parse_grok_usage_line_records(line: &str, pricing: &PricingTable) 
                     event: UsageEvent {
                         timestamp,
                         source: SourceKind::Grok,
-                        model: model_name.to_string(),
-                        session: session.clone(),
+                        model: model_name.to_string().into(),
+                        session: session.clone().into(),
                         project: None,
-                        file_path: String::new(),
+                        file_path: Arc::from(""),
                         usage: u,
                     },
                     pricing_ctx: ctx,
@@ -3083,10 +3289,10 @@ pub(super) fn parse_grok_usage_line_records(line: &str, pricing: &PricingTable) 
             event: UsageEvent {
                 timestamp,
                 source: SourceKind::Grok,
-                model,
-                session,
+                model: model.into(),
+                session: session.into(),
                 project: None,
-                file_path: String::new(),
+                file_path: Arc::from(""),
                 usage: u,
             },
             pricing_ctx: ctx,
@@ -3139,10 +3345,10 @@ pub(super) fn parse_grok_usage_line_records(line: &str, pricing: &PricingTable) 
         event: UsageEvent {
             timestamp,
             source: SourceKind::Grok,
-            model,
-            session,
+            model: model.into(),
+            session: session.into(),
             project: None,
-            file_path: String::new(),
+            file_path: Arc::from(""),
             usage,
         },
         pricing_ctx: PricingContext::default(),
@@ -3331,10 +3537,10 @@ pub(super) fn parse_pi_usage_line_records(
         event: UsageEvent {
             timestamp,
             source: SourceKind::Pi,
-            model,
-            session: session_id.clone(),
+            model: model.into(),
+            session: session_id.clone().into(),
             project: None,
-            file_path: String::new(),
+            file_path: Arc::from(""),
             usage,
         },
         pricing_ctx: ctx,
@@ -3515,10 +3721,10 @@ pub(super) fn parse_muse_usage_line_records(line: &str, pricing: &PricingTable) 
         event: UsageEvent {
             timestamp,
             source: SourceKind::Muse,
-            model,
-            session,
+            model: model.into(),
+            session: session.into(),
             project: None,
-            file_path: String::new(),
+            file_path: Arc::from(""),
             usage,
         },
         pricing_ctx: PricingContext::default(),
@@ -3651,10 +3857,10 @@ fn parse_opencode_message_file(
     let event = UsageEvent {
         timestamp,
         source: SourceKind::OpenCode,
-        model,
-        session,
-        project,
-        file_path: file_path.clone(),
+        model: model.into(),
+        session: session.into(),
+        project: project.map(Arc::from),
+        file_path: file_path.clone().into(),
         usage: UsageAccumulator { cost_usd, ..usage },
     };
 
@@ -3933,14 +4139,15 @@ fn parse_antigravity_db_file(
         let event = UsageEvent {
             timestamp,
             source: SourceKind::Gemini,
-            model: gen_event.model,
+            model: gen_event.model.into(),
             session: path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
-                .to_string(),
+                .to_string()
+                .into(),
             project: None,
-            file_path: file_path_str.clone(),
+            file_path: file_path_str.clone().into(),
             usage: UsageAccumulator { cost_usd, ..usage },
         };
         if cache_enabled {
@@ -4133,10 +4340,10 @@ fn parse_opencode_db_file(
         let event = UsageEvent {
             timestamp,
             source: SourceKind::OpenCode,
-            model: model.clone(),
-            session,
-            project,
-            file_path: format!("{file_path_str}#{message_id}"),
+            model: model.clone().into(),
+            session: session.into(),
+            project: project.map(Arc::from),
+            file_path: format!("{file_path_str}#{message_id}").into(),
             usage: UsageAccumulator { cost_usd, ..usage },
         };
         if cache_enabled {
@@ -4296,10 +4503,10 @@ pub(super) fn parse_codex_usage_line_records(
             event: UsageEvent {
                 timestamp,
                 source: SourceKind::Codex,
-                model,
-                session: String::new(),
+                model: model.into(),
+                session: Arc::from(""),
                 project: None,
-                file_path: String::new(),
+                file_path: Arc::from(""),
                 usage,
             },
             pricing_ctx: ctx,
@@ -4433,10 +4640,10 @@ pub(super) fn parse_codex_usage_line_records(
         event: UsageEvent {
             timestamp,
             source: SourceKind::Codex,
-            model,
-            session: String::new(),
+            model: model.into(),
+            session: Arc::from(""),
             project: None,
-            file_path: String::new(),
+            file_path: Arc::from(""),
             usage,
         },
         pricing_ctx: ctx,
@@ -4718,7 +4925,19 @@ pub(super) async fn fetch_openrouter_pricing() -> Result<HashMap<String, Pricing
 
 pub(super) fn incremental_cache_path() -> Option<PathBuf> {
     let base = dirs::cache_dir()?;
-    Some(base.join("tokenusage").join("parse-cache-v3.db"))
+    Some(base.join("tokenusage").join("parse-cache-v4.db"))
+}
+
+/// Removes the cache of `tu` 1.14 and older once this version has saved its own. The name differs
+/// so that an older `tu live` still running during an upgrade can't write into the new cache.
+fn remove_v3_cache(path: &Path) {
+    for name in [
+        "parse-cache-v3.db",
+        "parse-cache-v3.db-wal",
+        "parse-cache-v3.db-shm",
+    ] {
+        let _ = std::fs::remove_file(path.with_file_name(name));
+    }
 }
 
 /// Pre-v3 monolithic JSON cache, migrated into SQLite on first run then removed.
@@ -4940,8 +5159,8 @@ fn load_incremental_cache_inner(
         return Ok(IncrementalCacheStore::new(pricing_key.to_string()));
     }
 
-    let mut files = HashMap::new();
-    let mut meta = HashMap::new();
+    let mut files = FxHashMap::default();
+    let mut meta = FxHashMap::default();
     {
         let mut stmt = conn.prepare(
             "SELECT cache_key, size, mtime_secs, mtime_nanos, parsed_offset,
@@ -5025,7 +5244,7 @@ fn load_incremental_cache_meta_inner(
         return Ok(store);
     }
 
-    let mut meta = HashMap::new();
+    let mut meta = FxHashMap::default();
     {
         let mut stmt = conn.prepare(
             "SELECT cache_key, size, mtime_secs, mtime_nanos, parsed_offset,
@@ -5060,7 +5279,7 @@ fn load_incremental_cache_meta_inner(
     Ok(IncrementalCacheStore {
         version: INCREMENTAL_CACHE_VERSION,
         pricing_key: pricing_key.to_string(),
-        files: HashMap::new(),
+        files: FxHashMap::default(),
         meta,
         meta_only: true,
         changed: HashSet::new(),
@@ -5071,6 +5290,7 @@ fn load_incremental_cache_meta_inner(
 
 pub(super) fn save_incremental_cache(path: &Path, store: &mut IncrementalCacheStore) {
     if save_incremental_cache_inner(path, store).is_ok() {
+        remove_v3_cache(path);
         store.changed.clear();
         store.removed.clear();
         store.full_rewrite = false;
@@ -5121,7 +5341,12 @@ fn save_incremental_cache_inner(
 }
 
 pub(super) fn cache_file_key(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let text = path.to_string_lossy();
+    if text.contains('\\') {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
 }
 
 pub(super) fn read_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
@@ -5139,16 +5364,14 @@ pub(super) fn can_incremental_parse(cached: &CachedFileEntry, current: FileFinge
     if current.size <= cached.fingerprint.size {
         return false;
     }
-    let start_offset = cached.parsed_offset.max(cached.fingerprint.size);
-    start_offset > 0 && start_offset <= current.size
+    cached.parsed_offset > 0 && cached.parsed_offset <= current.size
 }
 
 pub(super) fn can_incremental_parse_meta(meta: &CachedFileMeta, current: FileFingerprint) -> bool {
     if current.size <= meta.fingerprint.size {
         return false;
     }
-    let start_offset = meta.parsed_offset.max(meta.fingerprint.size);
-    start_offset > 0 && start_offset <= current.size
+    meta.parsed_offset > 0 && meta.parsed_offset <= current.size
 }
 
 fn date_filter_allows(
@@ -5229,8 +5452,11 @@ pub(super) fn hydrate_cached_internal_events(
 ) -> Vec<InternalEvent> {
     hydrate_cached_stats_and_cost(cached, stats);
 
-    let session_meta = std::cell::LazyCell::new(|| derive_session_meta(file));
-    let file_path = std::cell::LazyCell::new(|| file.path.display().to_string());
+    let session_meta = std::cell::LazyCell::new(|| {
+        let (session, project) = derive_session_meta(file);
+        (Arc::<str>::from(session), project.map(Arc::<str>::from))
+    });
+    let file_path = std::cell::LazyCell::new(|| Arc::<str>::from(file.path.display().to_string()));
     let mut filtered = 0usize;
     let mut parsed = 0usize;
     let mut unknown_pricing = 0usize;
@@ -5297,8 +5523,11 @@ fn hydrate_cached_internal_events_owned(
 ) -> Vec<InternalEvent> {
     hydrate_cached_stats_and_cost(&cached, stats);
 
-    let session_meta = std::cell::LazyCell::new(|| derive_session_meta(file));
-    let file_path = std::cell::LazyCell::new(|| file.path.display().to_string());
+    let session_meta = std::cell::LazyCell::new(|| {
+        let (session, project) = derive_session_meta(file);
+        (Arc::<str>::from(session), project.map(Arc::<str>::from))
+    });
+    let file_path = std::cell::LazyCell::new(|| Arc::<str>::from(file.path.display().to_string()));
     let mut filtered = 0usize;
     let mut parsed = 0usize;
     let mut unknown_pricing = 0usize;
@@ -5379,7 +5608,7 @@ fn cached_usage_event_for_file(
         usage,
         session: Some(event.session.clone()),
         project: event.project.clone(),
-        file_path: (event.file_path != default_file_path).then(|| event.file_path.clone()),
+        file_path: (event.file_path != default_file_path.into()).then(|| event.file_path.clone()),
         cache_creation_1h_tokens: ctx.cache_creation_1h_tokens,
         speed: ctx.speed,
         model_calls: ctx.model_calls.max(1),
@@ -5676,7 +5905,7 @@ mod cache_tests {
                 .to_utc();
             cached.events.push(CachedUsageEvent {
                 timestamp,
-                model: "unpriced-perf-test-model".to_owned(),
+                model: "unpriced-perf-test-model".to_owned().into(),
                 usage: UsageAccumulator {
                     input_tokens: 12,
                     cost_usd: 0.42,
@@ -5703,10 +5932,10 @@ mod cache_tests {
         assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].session,
-            path.file_stem().unwrap().to_str().unwrap()
+            path.file_stem().unwrap().to_str().unwrap().into()
         );
         assert_eq!(events[0].project.as_deref(), Some("legacy-project"));
-        assert_eq!(events[0].file_path, path.display().to_string());
+        assert_eq!(events[0].file_path, path.display().to_string().into());
         assert_eq!(events[0].usage.cost_usd, 0.0);
         let stats = stats.snapshot();
         assert_eq!(stats.lines_total, 2);
@@ -5811,8 +6040,11 @@ mod cache_tests {
         let parsed = &records[0];
 
         assert_eq!(parsed.event.source, SourceKind::Grok);
-        assert_eq!(parsed.event.model, "grok-4.6-build");
-        assert_eq!(parsed.event.session, "019fa4ff-8769-76c1-b662-ab0d9141d183");
+        assert_eq!(parsed.event.model, "grok-4.6-build".into());
+        assert_eq!(
+            parsed.event.session,
+            "019fa4ff-8769-76c1-b662-ab0d9141d183".into()
+        );
         assert_eq!(parsed.event.usage.input_tokens, 659466 - 608640);
         assert_eq!(parsed.event.usage.cache_read_input_tokens, 608640);
         assert_eq!(parsed.event.usage.output_tokens, 11143);
@@ -5834,7 +6066,10 @@ mod cache_tests {
         let parsed = &records[0];
 
         assert_eq!(parsed.event.source, SourceKind::Grok);
-        assert_eq!(parsed.event.session, "01a03943-f501-70f3-a587-28e468a24112");
+        assert_eq!(
+            parsed.event.session,
+            "01a03943-f501-70f3-a587-28e468a24112".into()
+        );
         assert_eq!(parsed.event.usage.input_tokens, 200);
         assert_eq!(parsed.event.usage.cache_read_input_tokens, 800);
         assert_eq!(parsed.event.usage.output_tokens, 200);
@@ -5870,7 +6105,7 @@ mod cache_tests {
     }
 
     #[test]
-    fn claude_max_merge_dedupe_1h_fast_advisor_and_synthetic() {
+    fn claude_dedupe_1h_fast_advisor_and_synthetic() {
         let synth = r#"{"type":"assistant","timestamp":"2026-10-01T10:00:00Z","message":{"id":"m0","model":"<synthetic>","usage":{"input_tokens":50,"output_tokens":5}}}"#;
         assert!(matches!(
             parse_claude_usage_line_records(synth),
@@ -5888,7 +6123,7 @@ mod cache_tests {
         assert_eq!(r2[0].pricing_ctx.speed, ServiceSpeed::Fast);
         assert_eq!(r2[0].event.usage.input_tokens, 10);
         assert_eq!(r2[0].event.usage.output_tokens, 42);
-        assert_eq!(r2[1].event.model, "claude-opus-4-6");
+        assert_eq!(r2[1].event.model, "claude-opus-4-6".into());
         assert_eq!(r2[1].event.usage.input_tokens, 50);
         assert_eq!(r2[1].event.usage.output_tokens, 20);
 
@@ -5930,19 +6165,156 @@ mod cache_tests {
             .loaded
             .events
             .iter()
-            .find(|e| e.model == "claude-sonnet-4-6")
+            .find(|e| e.model == "claude-sonnet-4-6".into())
             .unwrap();
         let adv_ev = out
             .loaded
             .events
             .iter()
-            .find(|e| e.model == "claude-opus-4-6")
+            .find(|e| e.model == "claude-opus-4-6".into())
             .unwrap();
         assert_eq!(main_ev.usage.input_tokens, 10);
         assert_eq!(main_ev.usage.output_tokens, 42);
         assert_eq!(adv_ev.usage.input_tokens, 50);
         assert_eq!(adv_ev.usage.output_tokens, 20);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Output tokens counted in one Claude log, using and updating `store`.
+    fn read_claude_log(path: &Path, store: &mut IncrementalCacheStore) -> u64 {
+        let files = [DiscoveredFile {
+            source: SourceKind::Claude,
+            root: path.parent().unwrap().to_path_buf(),
+            path: path.to_path_buf(),
+        }];
+        let config = ParseFilesConfig {
+            filter: DateFilter::default(),
+            timezone: &TimeZoneMode::Utc,
+            pricing: Arc::new(PricingTable::default()),
+            worker_count: 1,
+            cache_enabled: true,
+            cache_path: None,
+            sort_events: true,
+        };
+        let out = parse_files_with_cache(&files, store, config);
+        let events = &out.loaded.events;
+        events.iter().map(|event| event.usage.output_tokens).sum()
+    }
+
+    fn claude_line(id: u32, output: u32) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-opus-5-5","usage":{{"input_tokens":1,"output_tokens":{output}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_line_caught_half_written_is_counted_once_finished() {
+        let path = std::env::temp_dir().join(format!("tu-half-{}.jsonl", std::process::id()));
+        let (first, second) = (claude_line(1, 10), claude_line(2, 200));
+        let mut store = IncrementalCacheStore::new("pk".into());
+        for cut in [1, second.len() / 2, second.len() - 1, second.len()] {
+            std::fs::write(&path, format!("{first}\n{}", &second[..cut])).unwrap();
+            let now = if cut == second.len() { 210 } else { 10 };
+            assert_eq!(read_claude_log(&path, &mut store), now, "cut at {cut}");
+            assert_eq!(
+                read_claude_log(&path, &mut store),
+                now,
+                "again, cut at {cut}"
+            );
+        }
+        // The unfinished line counted above must not be counted again with its newline.
+        std::fs::write(
+            &path,
+            format!("{first}\n{second}\n{}\n", claude_line(3, 3000)),
+        )
+        .unwrap();
+        assert_eq!(read_claude_log(&path, &mut store), 3210);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_cache_entry_that_cannot_be_understood_is_read_again() {
+        let dir = std::env::temp_dir().join(format!("tu-bad-entry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (log, db) = (dir.join("log.jsonl"), dir.join("cache.db"));
+        std::fs::write(&log, format!("{}\n", claude_line(1, 10))).unwrap();
+        let files = [DiscoveredFile {
+            source: SourceKind::Claude,
+            root: dir.clone(),
+            path: log,
+        }];
+        let count = |store: &mut IncrementalCacheStore| -> u64 {
+            let config = ParseFilesConfig {
+                filter: DateFilter::default(),
+                timezone: &TimeZoneMode::Utc,
+                pricing: Arc::new(PricingTable::default()),
+                worker_count: 1,
+                cache_enabled: true,
+                cache_path: Some(&db),
+                sort_events: true,
+            };
+            let out = parse_files_with_cache(&files, store, config);
+            let events = &out.loaded.events;
+            events.iter().map(|event| event.usage.output_tokens).sum()
+        };
+        let mut store = load_incremental_cache_meta(&db, "pk");
+        assert_eq!(count(&mut store), 10);
+        save_incremental_cache(&db, &mut store);
+        assert_eq!(count(&mut load_incremental_cache_meta(&db, "pk")), 10);
+
+        // What an older version would leave there: the same size and time, another format.
+        let conn = Connection::open(&db).unwrap();
+        let changed = conn
+            .execute("UPDATE files_v5 SET blob = x'545530350000'", [])
+            .unwrap();
+        assert_eq!(changed, 1);
+        drop(conn);
+        let mut store = load_incremental_cache_meta(&db, "pk");
+        assert_eq!(count(&mut store), 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_rewritten_to_something_longer_is_read_from_the_start() {
+        let path = std::env::temp_dir().join(format!("tu-again-{}.jsonl", std::process::id()));
+        let mut store = IncrementalCacheStore::new("pk".into());
+        std::fs::write(&path, format!("{}\n", claude_line(1, 10))).unwrap();
+        assert_eq!(read_claude_log(&path, &mut store), 10);
+        let text = format!("{}\n{}\n", claude_line(2, 200), claude_line(3, 3000));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(read_claude_log(&path, &mut store), 3200);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn claude_duplicate_snapshots_do_not_count_the_prompt_twice() {
+        // A gateway logs the prompt as all new input first, then with its cache split.
+        let first = UsageAccumulator {
+            input_tokens: 390_155,
+            ..UsageAccumulator::default()
+        };
+        let last = UsageAccumulator {
+            input_tokens: 435,
+            cache_read_input_tokens: 387_456,
+            output_tokens: 790,
+            ..UsageAccumulator::default()
+        };
+        for order in [[first, last, first], [last, first, last]] {
+            let (mut held, mut cache_1h) = (order[0], 0);
+            for next in &order[1..] {
+                merge_claude_snapshot(&mut held, &mut cache_1h, *next, 0);
+            }
+            assert_eq!(held, last);
+        }
+
+        // Before any output arrives, the snapshot that knows about caching wins.
+        let cached = UsageAccumulator {
+            output_tokens: 0,
+            ..last
+        };
+        let (mut held, mut cache_1h) = (first, 0);
+        assert!(merge_claude_snapshot(&mut held, &mut cache_1h, cached, 0));
+        assert_eq!(held, cached);
     }
 
     #[test]
@@ -5959,7 +6331,7 @@ mod cache_tests {
 
         let main = records
             .iter()
-            .find(|r| r.event.model == "grok-4.6")
+            .find(|r| r.event.model == "grok-4.6".into())
             .expect("grok-4.6 record");
         assert_eq!(main.event.usage.cache_creation_input_tokens, 4000);
         assert_eq!(main.pricing_ctx.model_calls, 10);
@@ -5973,7 +6345,7 @@ mod cache_tests {
 
         let fast = records
             .iter()
-            .find(|r| r.event.model == "grok-4.6-fast")
+            .find(|r| r.event.model == "grok-4.6-fast".into())
             .expect("grok-4.6-fast record");
         assert!((fast.event.usage.cost_usd - 0.0015).abs() < 1e-8);
         assert_eq!(fast.pricing_ctx.reported_cost_usd, Some(0.0015));
@@ -6007,7 +6379,7 @@ mod cache_tests {
         assert_eq!(hydrated.len(), 2);
         let hydrated_fast = hydrated
             .iter()
-            .find(|e| e.event.model == "grok-4.6-fast")
+            .find(|e| e.event.model == "grok-4.6-fast".into())
             .unwrap();
         assert!((hydrated_fast.event.usage.cost_usd - 0.0015).abs() < 1e-8);
     }
@@ -6074,11 +6446,12 @@ mod cache_tests {
         old_entry.codex_service_tier = ServiceSpeed::Ultrafast;
         old_entry.codex_fork_anchor_ms = Some(123_456);
         old_entry.codex_request_ledger_active = true;
+        old_entry.codex_last_signature = Some((1, 2, 3, 4, 500));
         old_entry.events.push(CachedUsageEvent {
             timestamp: DateTime::parse_from_rfc3339("2026-01-10T12:00:00Z")
                 .unwrap()
                 .to_utc(),
-            model: "claude-sonnet-4-6".to_string(),
+            model: "claude-sonnet-4-6".to_string().into(),
             usage: UsageAccumulator {
                 input_tokens: 100,
                 output_tokens: 10,
@@ -6102,6 +6475,7 @@ mod cache_tests {
         assert_eq!(decoded.codex_service_tier, ServiceSpeed::Ultrafast);
         assert_eq!(decoded.codex_fork_anchor_ms, Some(123_456));
         assert!(decoded.codex_request_ledger_active);
+        assert_eq!(decoded.codex_last_signature, Some((1, 2, 3, 4, 500)));
         assert_eq!(decoded.events[0].cache_creation_1h_tokens, 55);
         assert_eq!(decoded.events[0].speed, ServiceSpeed::Fast);
         assert_eq!(decoded.events[0].model_calls, 3);
@@ -6114,7 +6488,7 @@ mod cache_tests {
             timestamp: DateTime::parse_from_rfc3339("2026-11-20T12:00:00Z")
                 .unwrap()
                 .to_utc(),
-            model: "claude-sonnet-4-6".to_string(),
+            model: "claude-sonnet-4-6".to_string().into(),
             usage: UsageAccumulator {
                 input_tokens: 200,
                 output_tokens: 20,
@@ -6187,7 +6561,7 @@ mod cache_tests {
             panic!("expected Claude line with duplicate session_id and null iterations to parse");
         };
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].event.session, "sess-camel");
+        assert_eq!(records[0].event.session, "sess-camel".into());
         assert_eq!(records[0].event.usage.input_tokens, 120);
         assert_eq!(records[0].event.usage.cache_creation_input_tokens, 500);
         assert_eq!(records[0].event.usage.cache_read_input_tokens, 4000);
@@ -6213,8 +6587,8 @@ mod cache_tests {
             panic!("expected assistant Pi record");
         };
         assert_eq!(recs[0].event.source, SourceKind::Pi);
-        assert_eq!(recs[0].event.session, "sess-pi-1");
-        assert_eq!(recs[0].event.model, "anthropic/claude-sonnet-4-6");
+        assert_eq!(recs[0].event.session, "sess-pi-1".into());
+        assert_eq!(recs[0].event.model, "anthropic/claude-sonnet-4-6".into());
         assert_eq!(recs[0].event.usage.input_tokens, 1000);
         assert_eq!(recs[0].event.usage.cache_read_input_tokens, 5000);
         assert_eq!(recs[0].event.usage.cache_creation_input_tokens, 300);
@@ -6228,7 +6602,7 @@ mod cache_tests {
         else {
             panic!("expected toolResult Pi record");
         };
-        assert_eq!(tool_recs[0].event.model, "Tools/summaries");
+        assert_eq!(tool_recs[0].event.model, "Tools/summaries".into());
         assert_eq!(tool_recs[0].event.usage.output_tokens, 40);
         assert_eq!(tool_recs[0].pricing_ctx.reported_cost_usd, None);
 
@@ -6238,7 +6612,7 @@ mod cache_tests {
         else {
             panic!("expected compaction Pi record");
         };
-        assert_eq!(cmp_recs[0].event.model, "Tools/summaries");
+        assert_eq!(cmp_recs[0].event.model, "Tools/summaries".into());
         assert!((cmp_recs[0].event.usage.cost_usd - 0.02).abs() < 1e-8);
     }
 
@@ -6250,8 +6624,8 @@ mod cache_tests {
             panic!("expected Muse v1 record");
         };
         assert_eq!(recs[0].event.source, SourceKind::Muse);
-        assert_eq!(recs[0].event.session, "sess-muse-1");
-        assert_eq!(recs[0].event.model, "claude-sonnet-4-6");
+        assert_eq!(recs[0].event.session, "sess-muse-1".into());
+        assert_eq!(recs[0].event.model, "claude-sonnet-4-6".into());
         assert_eq!(
             recs[0].event.timestamp.timestamp_millis(),
             1_760_000_000_123
@@ -6267,7 +6641,7 @@ mod cache_tests {
         else {
             panic!("expected Muse v3 record");
         };
-        assert_eq!(recs_v3[0].event.model, "gpt-5.4");
+        assert_eq!(recs_v3[0].event.model, "gpt-5.4".into());
         assert_eq!(recs_v3[0].event.usage.input_tokens, 300);
         assert_eq!(recs_v3[0].event.usage.cache_read_input_tokens, 200);
     }

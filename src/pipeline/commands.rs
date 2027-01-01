@@ -121,7 +121,7 @@ pub(crate) async fn run_doctor(args: DailyArgs) -> Result<()> {
             }
             if pricing.find_rate(&event.model).is_none() {
                 *missing_pricing_models
-                    .entry(event.model.clone())
+                    .entry(event.model.to_string())
                     .or_insert(0) += 1;
             }
         }
@@ -1047,7 +1047,7 @@ pub(crate) async fn run_session(args: SessionArgs) -> Result<()> {
         let session_key = if event.session.is_empty() {
             event.project.as_deref().unwrap_or("unknown")
         } else {
-            event.session.as_str()
+            &*event.session
         };
         if let Some(agg) = grouped.get_mut(session_key) {
             agg.add_event(&event);
@@ -1064,7 +1064,7 @@ pub(crate) async fn run_session(args: SessionArgs) -> Result<()> {
             let models = agg
                 .by_model
                 .into_iter()
-                .map(|(model, totals)| (model, totals.to_counts()))
+                .map(|(model, totals)| (model.to_string(), totals.to_counts()))
                 .collect::<BTreeMap<_, _>>();
             let sources = agg
                 .by_source
@@ -1082,7 +1082,7 @@ pub(crate) async fn run_session(args: SessionArgs) -> Result<()> {
 
             SessionJsonRow {
                 session_id: session,
-                project: agg.project,
+                project: agg.project.map(|name| name.to_string()),
                 last_activity: format_display_datetime(last_activity, &tz),
                 totals: agg.totals.to_counts(),
                 models,
@@ -1579,7 +1579,7 @@ pub(crate) async fn run_carbon(args: CarbonArgs) -> Result<()> {
         total_tokens += event.usage.total_tokens();
         total_cost += event.usage.cost_usd;
         let entry = by_model
-            .entry(event.model.as_str())
+            .entry(&*event.model)
             .or_insert_with(|| (0, UsageAccumulator::default()));
         entry.0 += 1;
         entry.1.add(event.usage);
@@ -2233,7 +2233,7 @@ pub(crate) async fn run_rank(args: RankArgs) -> Result<()> {
         total_tokens += tok;
         total_cost += cost;
 
-        let model = e.model.as_str();
+        let model = &*e.model;
         let ms = model_stats.entry(model).or_insert((0, 0.0));
         ms.0 += tok;
         ms.1 += cost;
@@ -2254,7 +2254,7 @@ pub(crate) async fn run_rank(args: RankArgs) -> Result<()> {
         ds.1 += cost;
         *ds.2.entry(model).or_insert(0) += tok;
 
-        let sess = e.session.as_str();
+        let sess = &*e.session;
         if !sess.trim().is_empty() {
             match session_stats.get_mut(sess) {
                 Some(ss) => {
@@ -2532,7 +2532,7 @@ pub(crate) async fn run_breakdown(args: BreakdownArgs) -> Result<()> {
             let cost = e.usage.cost_usd;
             let raw_proj = e.project.as_deref().unwrap_or("-");
             let entry = raw_model_map
-                .entry(e.model.as_str())
+                .entry(&*e.model)
                 .or_insert_with(|| (0, 0.0, HashMap::new()));
             entry.0 += tok;
             entry.1 += cost;
@@ -2581,7 +2581,7 @@ pub(crate) async fn run_breakdown(args: BreakdownArgs) -> Result<()> {
                 .or_insert_with(|| (0, 0.0, HashMap::new()));
             entry.0 += tok;
             entry.1 += cost;
-            let sub = entry.2.entry(e.model.as_str()).or_insert((0, 0.0));
+            let sub = entry.2.entry(&*e.model).or_insert((0, 0.0));
             sub.0 += tok;
             sub.1 += cost;
         }

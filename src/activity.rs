@@ -417,7 +417,7 @@ fn infer_project_label(event: &UsageEvent) -> String {
         return project.to_string();
     }
 
-    let path = Path::new(&event.file_path);
+    let path = Path::new(&*event.file_path);
     if let Some(parent) = path.parent().and_then(|value| value.file_name()) {
         let name = parent.to_string_lossy().trim().to_string();
         if !name.is_empty() {
@@ -869,10 +869,10 @@ mod tests {
                 .single()
                 .unwrap(),
             source,
-            model: "gpt-5.3-codex".to_string(),
-            session: format!("session-{project}"),
-            project: Some(project.to_string()),
-            file_path: file_path.to_string(),
+            model: "gpt-5.3-codex".to_string().into(),
+            session: format!("session-{project}").into(),
+            project: Some(project.to_string().into()),
+            file_path: file_path.to_string().into(),
             usage: UsageAccumulator::default(),
         }
     }

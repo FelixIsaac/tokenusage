@@ -2346,9 +2346,7 @@ fn format_peak_bucket_label(period_label: &str, raw: &str) -> String {
     raw.to_string()
 }
 
-fn format_usd(value: f64) -> String {
-    format!("${value:.2}")
-}
+use crate::types::format_usd;
 
 fn expand_user_path(input: &str) -> PathBuf {
     if input == "~"

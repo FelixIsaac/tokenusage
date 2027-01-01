@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
@@ -7,17 +8,19 @@ use crate::types::{CodexRawUsage, ServiceSpeed, UsageAccumulator};
 
 use super::{CachedFileEntry, CachedFileStats, CachedUsageEvent, FileFingerprint};
 
-const MAGIC: &[u8; 4] = b"TU05";
+const MAGIC: &[u8; 4] = b"TU06";
 
 pub(super) fn encode_cached_file_entry(entry: &CachedFileEntry) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + entry.events.len() * 28);
     out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&entry.tail_mark.to_le_bytes());
 
     let has_codex = entry.codex_last_model.is_some()
         || entry.codex_last_totals.is_some()
         || entry.codex_service_tier != ServiceSpeed::Standard
         || entry.codex_fork_anchor_ms.is_some()
-        || entry.codex_request_ledger_active;
+        || entry.codex_request_ledger_active
+        || entry.codex_last_signature.is_some();
     out.push(u8::from(has_codex));
     if has_codex {
         match &entry.codex_last_model {
@@ -47,6 +50,12 @@ pub(super) fn encode_cached_file_entry(entry: &CachedFileEntry) -> Vec<u8> {
             None => out.push(0),
         }
         out.push(u8::from(entry.codex_request_ledger_active));
+        out.push(u8::from(entry.codex_last_signature.is_some()));
+        if let Some((a, b, c, d, e)) = entry.codex_last_signature {
+            for part in [a, b, c, d, e] {
+                write_u64(&mut out, part);
+            }
+        }
     }
 
     let mut models = Vec::<&str>::new();
@@ -57,7 +66,7 @@ pub(super) fn encode_cached_file_entry(entry: &CachedFileEntry) -> Vec<u8> {
     let mut project_map = HashMap::<&str, u32>::new();
 
     for ev in &entry.events {
-        intern(&mut models, &mut model_map, ev.model.as_str());
+        intern(&mut models, &mut model_map, &ev.model);
         if let Some(s) = ev.session.as_deref() {
             intern(&mut sessions, &mut session_map, s);
         }
@@ -81,7 +90,7 @@ pub(super) fn encode_cached_file_entry(entry: &CachedFileEntry) -> Vec<u8> {
         }
         prev_ts_ms = ts_ms;
 
-        let model_idx = *model_map.get(ev.model.as_str()).unwrap_or(&0);
+        let model_idx = *model_map.get(&*ev.model).unwrap_or(&0);
         let session_idx = ev
             .session
             .as_deref()
@@ -148,14 +157,16 @@ pub(super) fn decode_cached_file_entry(
 ) -> Result<CachedFileEntry> {
     let mut r = Reader { data: blob, pos: 0 };
     if r.read_bytes(4)? != MAGIC {
-        bail!("invalid TU05 cache magic");
+        bail!("invalid TU06 cache magic");
     }
+    let tail_mark = u64::from_le_bytes(r.read_bytes(8)?.try_into().unwrap());
 
     let mut codex_last_model = None;
     let mut codex_last_totals = None;
     let mut codex_service_tier = ServiceSpeed::Standard;
     let mut codex_fork_anchor_ms = None;
     let mut codex_request_ledger_active = false;
+    let mut codex_last_signature = None;
 
     if r.read_u8()? != 0 {
         if r.read_u8()? != 0 {
@@ -175,15 +186,25 @@ pub(super) fn decode_cached_file_entry(
             codex_fork_anchor_ms = Some(r.read_i64()?);
         }
         codex_request_ledger_active = r.read_u8()? != 0;
+        if r.read_u8()? != 0 {
+            codex_last_signature = Some((
+                r.read_u64()?,
+                r.read_u64()?,
+                r.read_u64()?,
+                r.read_u64()?,
+                r.read_u64()?,
+            ));
+        }
     }
 
-    let models = r.read_str_table()?;
-    let sessions = r.read_str_table()?;
-    let projects = r.read_str_table()?;
+    let models = r.read_shared_table()?;
+    let sessions = r.read_shared_table()?;
+    let projects = r.read_shared_table()?;
 
     let event_count = r.read_u64()? as usize;
     let mut events = Vec::with_capacity(event_count.min(65_536));
     let mut prev_ts_ms: i64 = 0;
+    let unnamed: Arc<str> = Arc::from("");
 
     for idx in 0..event_count {
         let ts_ms = if idx == 0 {
@@ -199,7 +220,7 @@ pub(super) fn decode_cached_file_entry(
         let session_idx = r.read_u64()? as usize;
         let project_idx = r.read_u64()? as usize;
 
-        let model = models.get(model_idx).cloned().unwrap_or_default();
+        let model = models.get(model_idx).unwrap_or(&unnamed).clone();
         let session = session_idx
             .checked_sub(1)
             .and_then(|i| sessions.get(i).cloned());
@@ -238,7 +259,7 @@ pub(super) fn decode_cached_file_entry(
             1
         };
         let file_path = if (flags & 0x40) != 0 {
-            Some(r.read_str()?)
+            Some(r.read_str()?.into())
         } else {
             None
         };
@@ -270,11 +291,13 @@ pub(super) fn decode_cached_file_entry(
         stats,
         events,
         parsed_offset,
+        tail_mark,
         codex_last_model,
         codex_last_totals,
         codex_service_tier,
         codex_fork_anchor_ms,
         codex_request_ledger_active,
+        codex_last_signature,
     })
 }
 
@@ -355,7 +378,7 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn read_u8(&mut self) -> Result<u8> {
         if self.pos >= self.data.len() {
-            bail!("unexpected EOF in TU05 cache");
+            bail!("unexpected EOF in TU06 cache");
         }
         let b = self.data[self.pos];
         self.pos += 1;
@@ -368,7 +391,7 @@ impl<'a> Reader<'a> {
             .checked_add(len)
             .ok_or_else(|| anyhow::anyhow!("overflow"))?;
         if end > self.data.len() {
-            bail!("unexpected EOF in TU05 cache");
+            bail!("unexpected EOF in TU06 cache");
         }
         let slice = &self.data[self.pos..end];
         self.pos = end;
@@ -382,7 +405,7 @@ impl<'a> Reader<'a> {
             let b = self.read_u8()?;
             let val = u64::from(b & 0x7f);
             if shift >= 64 || (shift == 63 && val > 1) {
-                bail!("varint overflow in TU05 cache");
+                bail!("varint overflow in TU06 cache");
             }
             res |= val << shift;
             if (b & 0x80) == 0 {
@@ -401,6 +424,10 @@ impl<'a> Reader<'a> {
         let len = self.read_u64()? as usize;
         let bytes = self.read_bytes(len)?;
         Ok(std::str::from_utf8(bytes)?.to_string())
+    }
+
+    fn read_shared_table(&mut self) -> Result<Vec<Arc<str>>> {
+        Ok(self.read_str_table()?.into_iter().map(Arc::from).collect())
     }
 
     fn read_str_table(&mut self) -> Result<Vec<String>> {

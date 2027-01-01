@@ -6,7 +6,7 @@ This document outlines the strategic roadmap for **tokenusage** as a real-time d
 
 ## 🎯 Core Philosophy & Direction
 
-1. **Zero-Cloud Privacy & Speed:** 100% local log and database parsing in under **0.08 seconds**. No telemetry or logs ever leave the developer's machine.
+1. **Zero-Cloud Privacy & Speed:** 100% local log and database parsing that reads only what changed. No telemetry or logs ever leave the developer's machine.
 2. **Rate-Limit & Capacity Shield:** Keep developers from hitting unexpected quota walls or rate limits mid-refactor.
 3. **Unified Multi-Agent Hub:** Single local control plane across **Claude Code, OpenAI Codex, Antigravity/AGY, Gemini CLI, OpenCode, Grok Build, DeepSeek, OpenRouter, Kimi, and Anthropic API**.
 
