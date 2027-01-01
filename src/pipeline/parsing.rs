@@ -1629,6 +1629,16 @@ pub(super) enum MultiLineResult {
     MissingUsage,
 }
 
+/// A request ran in fast mode if any of its lines says so: older versions of Claude Code left the
+/// speed off the first one.
+fn merge_speed(dst: &mut ServiceSpeed, src: ServiceSpeed) -> bool {
+    let changed = *dst == ServiceSpeed::Standard && src != ServiceSpeed::Standard;
+    if changed {
+        *dst = src;
+    }
+    changed
+}
+
 /// Merge a repeated Claude record (same message and request) into the one already held.
 ///
 /// Repeats are snapshots of one request, so exactly one snapshot's token split is kept.
@@ -1706,6 +1716,7 @@ fn dedupe_claude_events(events: &mut Vec<InternalEvent>, pricing: &PricingTable)
                 item.event.usage,
                 item.pricing_ctx.cache_creation_1h_tokens,
             );
+            changed |= merge_speed(&mut held.pricing_ctx.speed, item.pricing_ctx.speed);
             changed |= merge_reported_cost_max(
                 &mut held.pricing_ctx.reported_cost_usd,
                 item.pricing_ctx.reported_cost_usd,
@@ -2094,6 +2105,7 @@ pub(super) fn parse_single_file(
                         parsed.event.usage,
                         parsed.pricing_ctx.cache_creation_1h_tokens,
                     );
+                    merge_speed(&mut c_ev.speed, parsed.pricing_ctx.speed);
                     merge_reported_cost_max(
                         &mut c_ev.reported_cost_usd,
                         parsed.pricing_ctx.reported_cost_usd,
@@ -2108,6 +2120,7 @@ pub(super) fn parse_single_file(
                         parsed.event.usage,
                         parsed.pricing_ctx.cache_creation_1h_tokens,
                     );
+                    merge_speed(&mut l_ev.pricing_ctx.speed, parsed.pricing_ctx.speed);
                     merge_reported_cost_max(
                         &mut l_ev.pricing_ctx.reported_cost_usd,
                         parsed.pricing_ctx.reported_cost_usd,
@@ -6477,6 +6490,67 @@ mod cache_tests {
         format!(
             r#"{{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-opus-5-5","usage":{{"input_tokens":1,"output_tokens":{output}}}}}}}"#
         )
+    }
+
+    #[test]
+    fn a_request_is_fast_if_any_of_its_lines_says_so() {
+        let dir = std::env::temp_dir().join(format!("tu-fast-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |output: u32, speed: &str| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","requestId":"r1","message":{{"id":"m1","model":"claude-opus-4-6","usage":{{"input_tokens":1000,"output_tokens":{output}{speed}}}}}}}"#
+            ) + "\n"
+        };
+        let (plain, fast) = (line(1, ""), line(900, r#","speed":"fast""#));
+        let mut pricing = PricingTable::default();
+        let rate = PricingRate {
+            input_per_million: 5.0,
+            output_per_million: 25.0,
+            ..PricingRate::default()
+        };
+        pricing.exact.insert("claude-opus-4-6".to_string(), rate);
+        let pricing = Arc::new(pricing);
+        let (one, two) = (dir.join("1.jsonl"), dir.join("2.jsonl"));
+        let cost = |paths: &[&PathBuf], store: &mut IncrementalCacheStore| {
+            let files: Vec<DiscoveredFile> = paths
+                .iter()
+                .map(|path| DiscoveredFile {
+                    source: SourceKind::Claude,
+                    root: dir.clone(),
+                    path: (*path).clone(),
+                })
+                .collect();
+            let config = ParseFilesConfig {
+                filter: DateFilter::default(),
+                timezone: &TimeZoneMode::Utc,
+                pricing: pricing.clone(),
+                worker_count: 1,
+                cache_enabled: true,
+                cache_path: None,
+                sort_events: false,
+                scope: Scope::All,
+            };
+            let loaded = parse_files_with_cache(&files, store, config).loaded;
+            assert_eq!(loaded.events.len(), 1);
+            loaded.events[0].usage.cost_usd
+        };
+        let fresh = || IncrementalCacheStore::new("pk".into());
+
+        std::fs::write(&one, &fast).unwrap();
+        let want = cost(&[&one], &mut fresh());
+        std::fs::write(&one, &plain).unwrap();
+        let mut store = fresh();
+        assert!(cost(&[&one], &mut store) < want);
+        // Added to the log after the first line was cached, then all at once, then in two logs.
+        std::fs::write(&one, format!("{plain}{fast}")).unwrap();
+        assert_eq!(cost(&[&one], &mut store), want);
+        assert_eq!(cost(&[&one], &mut store), want);
+        assert_eq!(cost(&[&one], &mut fresh()), want);
+        std::fs::write(&one, &plain).unwrap();
+        std::fs::write(&two, &fast).unwrap();
+        assert_eq!(cost(&[&one, &two], &mut fresh()), want);
+        assert_eq!(cost(&[&two, &one], &mut fresh()), want);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --lib remembered_days
+      - run: cargo test --lib cache_tests
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:

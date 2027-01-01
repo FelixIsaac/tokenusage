@@ -745,7 +745,8 @@ const DEFAULT_IGNORED_DIR_NAMES: &[&str] = &[
 // v6: duplicate Claude records keep one record's token split instead of a per-field max.
 // v7: entries end at the last whole line and carry a fingerprint of the bytes before it.
 // v8: attempts refused partway are counted.
-const INCREMENTAL_CACHE_VERSION: u32 = 8;
+// v9: a request is fast if any of its lines says so.
+const INCREMENTAL_CACHE_VERSION: u32 = 9;
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
 const OPENROUTER_PRICING_CACHE_VERSION: u32 = 1;
 const OPENROUTER_PRICING_CACHE_TTL_SECS: u64 = 6 * 60 * 60;
